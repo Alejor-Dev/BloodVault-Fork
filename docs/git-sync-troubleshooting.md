@@ -1,4 +1,4 @@
-# Git Sync v0.5 diagnostics
+# Git Sync v0.6 diagnostics
 
 Open **Git Sync → Settings → Diagnostics** for a local check.
 If the status is Unchecked, run **Check status**. If preferences cannot
@@ -26,6 +26,21 @@ English Git diagnostics. A hidden private repository can look missing.
 | Cancelled, Interrupted | Inspect the result before retrying. The command might have completed a ref update. |
 | TooLarge, InvalidOutput | Check listing size, UTF-8 paths, Git version and repository format. A partial response is unusable. |
 | Rejected | Git returned a nonzero exit code without a recognized category. Check the deployment and local Git status independently. |
+
+## Automatic sync
+
+- If **Automatic** shows no destination, run diagnostics and confirm
+  the repository in Settings. Anonymous access only supports downloads.
+- When Offline, continue saving locally. A retry checks the actual remote.
+  Pausing blocks scheduled work. An open review or unsaved tab delays it.
+- When Review required appears, inspect status and recovery points.
+  Resolve the cause, then pause and resume. An existing local commit
+  cannot be implicitly approved by a later timer.
+- If settings cannot be saved, automation stops in this window. Previously
+  persisted options may still apply after restart. Verify the stored
+  preferences before reopening the vault.
+- If the task was cancelled during application, inspect the working copy,
+  recovery point and upstream before another attempt.
 
 ## Manual sync
 

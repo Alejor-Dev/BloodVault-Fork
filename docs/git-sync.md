@@ -1,8 +1,8 @@
-# Git Sync v0.5
+# Git Sync v0.6
 
 Git Sync is an experimental, opt-in feature for an existing Git checkout.
-Use a disposable vault and a trusted local environment. Opening a vault
-does not start Git or contact a server. Editing and search work without Git.
+Use a disposable vault and a trusted local environment. With automatic sync off, opening
+a vault does not start Git or contact a server. Editing and search work without Git.
 
 ## Open the native panel
 
@@ -25,10 +25,10 @@ does not start Git or contact a server. Editing and search work without Git.
 5. Confirm a local commit or a clean fast-forward. **Local commit** also
    works offline against cached tracking information after confirmation
    of the repository. A local commit requires a repository-local author
-   name and email. No sync operation automatically publishes changes.
+   name and email. Manual sync leaves publication to a separate action.
 6. **Push changes** opens a separate review for a single eligible commit
-   from the current session. It requires the complete commit ID. Live
-   publication remains untested. Keep it out of evaluation workflows.
+   from the current session. It requires the complete commit ID. Remote writes to GitHub from the application
+   remain untested. Keep it out of evaluation workflows.
 
 **Backups** shows recovery points. Both history and restore commands open
 this list. Select **View versions**, choose the file and role, then review
@@ -43,9 +43,43 @@ Escape dismisses a review or requests cancellation during work. Check
 status afterward. **Pause** blocks operations until resumed. **Disconnect**
 clears the local approval. **Disable** clears the preferences. Both leave
 the repository, recovery files and external credentials intact. Verify the
-status of any external helper separately. There is no startup, timed or
-shutdown sync. The GitHub setup wizard, device management and browsing the
-full Git log are outside this milestone.
+status of any external helper separately. The GitHub setup wizard,
+device management and browsing the full Git log remain future work.
+
+## Automatic sync
+
+After confirming the destination, open **Automatic**. Existing v0.5
+preferences stay in manual mode. Select an interval and the desired
+events. Click a value to cycle through the options.
+
+| Setting | Choices | Initial value |
+| --- | --- | --- |
+| Mode | Off, Download only, Two-way | Off |
+| Periodic timer | Off, 1, 5, 10, 15, 30 or 60 minutes | 5 minutes |
+| Quiet time after saved edits | Off, 10, 30, 60, 120 or 300 seconds | 30 seconds |
+| On open | On or off | On when enrolled |
+| On focus | On or off | Off |
+| On close | On or off | Off |
+
+**Download only** fetches and applies safe fast-forwards on a clean
+checkout. Local edits and existing commits stay local. **Two-way** also
+commits and uploads eligible additions and edits, including untracked
+Markdown and opted-in pictures, without reviewing each file. Verify the
+destination, privacy and exclusions first. Select an existing authentication
+method, choose **Two-way…**, type `PUBLISH` and confirm. This approval
+applies to the displayed repository and tracking branch. Enabling an
+automatic mode with On open selected can trigger a first run when the
+panel closes. Changing authentication, the destination or file policy
+turns automation off. **Off** keeps the manual commands available.
+
+Automatic operations never apply deletions or publish pre-existing
+commits. Review renames, deletions, divergences and unknown publication
+outcomes manually. Offline edits use the normal local save path. After
+a failed connection the next scheduled retry checks connectivity, with
+delays from 10 seconds to five minutes. No external monitoring service
+is involved. Escape cancels active work. On close, a saved checkout
+can attempt one sync with a four-second cancellation budget. Do not
+rely on this final attempt to publish pending work.
 
 ## Run the checks
 
@@ -53,7 +87,7 @@ Follow the [build instructions](../README.md#build) with Blood 0.0.25.
 The [Linux workflow](../.github/workflows/ports.yml) covers the native
 headers, Clang and wgpu. The lab also needs Python 3 (standard library)
 and a recent Git supporting `--no-lazy-fetch`. See the
-[verified toolchain and results](git-sync-benchmarks.md#v05-verification).
+[verified toolchain and results](git-sync-benchmarks.md#v06-verification).
 
 ```sh
 blood pkg fetch
@@ -64,9 +98,10 @@ python3 tools/sync_lab.py
 python3 tools/sync_lab.py --full
 ```
 
-The ordinary suite skips 21 integration tests. The first Python command
+The ordinary suite skips 22 integration tests. The first Python command
 runs just those tests. The second runs the complete suite with temporary
-repositories and the verdict cache disabled. Both work offline once the
+repositories and the verdict cache disabled. The two-device test pushes
+only to a disposable bare repository on the local filesystem. Both work offline once the
 build dependencies are installed. The harness takes no vault or credential
 arguments. Leave the internal `BV_SYNC_*` environment variables unset.
 

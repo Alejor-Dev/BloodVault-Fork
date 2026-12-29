@@ -1,11 +1,11 @@
-# Git Sync v0.5 security boundaries
+# Git Sync v0.6 security boundaries
 
 ## Local storage
 
 Under the platform configuration directory, BloodVault uses
 `BloodVault/sync-<SHA-256 of the vault root>/settings` and a sibling
 `recovery` directory. Settings hold policy flags, pause state, the helper
-selection, a digest of the root, URL and refs, and a UTC timestamp.
+selection, automatic mode and triggers, a digest of the root, URL and refs, and a UTC timestamp.
 They store no credential or note text. The binding detects a changed
 destination. It cannot defend against a writer with access to settings.
 Keep this directory private and outside synchronized or shared folders.
@@ -119,7 +119,7 @@ platform validation is complete.
 
 ## Publication
 
-[Publication](../src/sync_publish.blood) requires separate approval of
+Manual [publication](../src/sync_publish.blood) requires separate approval of
 the URL and full commit ID. The receipt must represent one new commit
 directly on top of the observed upstream. The provider checks the parent,
 selected content, recovery files, repository state and advertised tip.
@@ -128,8 +128,13 @@ tag following or submodule recursion. The provider rechecks the advertised
 tip and refreshes tracking after success. A remote can still change between
 observations. An interruption can leave the result unknown.
 
-No push was executed for v0.5, including in the synthetic lab. Tests cover
-preconditions and argument construction. Server acceptance, rejection,
-credentials with write permission and post-publication verification remain
-untested. Existing ahead histories and multi-commit backlogs require
-independent review.
+Scheduled publication requires advance consent in **Automatic**. It
+includes eligible new files. A path policy cannot recognize secrets in
+a note. Keep sensitive files out of enrolled vaults. Approval does not
+extend to unrelated commits, deletions, merges or a stack of local
+commits. An interrupted push may have reached the server. Fetch and
+inspect both histories before retrying manually.
+
+The lab exercises the push path against a disposable local bare
+repository. It never writes to GitHub. Private authentication, GitHub
+branch rules and server-side rejection remain unverified in the app.

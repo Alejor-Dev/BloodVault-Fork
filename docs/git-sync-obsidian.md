@@ -5,6 +5,8 @@ the vault and other sync services. Check remote visibility, local Git
 identity, branch, tracking ref and ignored files separately on every
 device. Prefer a private repository. Use test notes first.
 
+Disable automatic sync in one client before enabling it in another.
+
 1. Finish saving in the active editor. Pause other synchronization
    clients, including scheduled Obsidian Git tasks, before switching.
 2. Check status and fetch on the receiving device. Review incoming

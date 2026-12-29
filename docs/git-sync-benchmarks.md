@@ -222,3 +222,65 @@ vary with the host. They do not establish a performance guarantee.
 
 Private credentials, remote writes, live Obsidian interaction, Windows
 and macOS remain unverified. The native panel and storage are experimental.
+
+## v0.6 verification
+
+Linux x86-64, Blood 0.0.25 and Git 2.56.1. The v0.5 offline run passed
+185 tests before development. The final type check and native build passed.
+
+| Run | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: |
+| Default suite | 172 | 0 | 22 |
+| Full offline lab | 194 | 0 | 0 |
+| Native lab including anonymous GitHub clone and fetch | 22 | 0 | 0 |
+
+These runs overlap. Both lab runs verified all 785 protected files.
+New tests exercised monotonic timers, coalescing, debounce, retry limits,
+pausing, the final selection of startup options, settings migration,
+cancellation and cross-window locking. Two disposable clones and a local
+bare repository exercised download-only mode, an authorized commit and
+push, clean fast-forward, a repeat with no empty commit, missing author
+identity, refusal to publish earlier local commits, and preservation of
+divergent edits. The application did not publish notes to GitHub.
+
+### Window checks
+
+Xvfb, software Vulkan and a synthetic single-note checkout were used for
+desktop checks. A loopback proxy simulated connection refusal and a stalled
+connection. The first retry reached the proxy after 10.185 seconds.
+A note edit preempted stalled work and saved in 1.086 seconds. With only
+shutdown and timer triggers active, no request reached the proxy before
+the close event. The app exited normally after 4.188 seconds including
+cancellation and cleanup. These are individual observations.
+
+The table reports median resident memory over twelve samples taken every
+half second after startup. The CPU column is total process CPU time during
+the same six-second period. Download mode used a five-minute interval and
+no startup request. The sample excluded all active Git work.
+
+| Build and mode | RSS MiB | CPU seconds |
+| --- | ---: | ---: |
+| v0.5 off | 125.422 | 0.00 |
+| v0.6 off | 125.410 | 0.01 |
+| v0.6 download idle | 125.965 | 0.01 |
+
+Idle download mode used about 0.56 MiB more than disabled v0.6 in this
+sample. The executable grew from 5,949,136 to 5,973,712 bytes. Host and
+renderer variability limit comparisons. These checks do not establish
+a startup latency guarantee or bound peak memory during a transfer.
+
+### Inactive command-line benchmarks
+
+The following medians compare the original application with v0.6 using
+the same paired method as v0.5. They exclude desktop startup, network
+operations and the cost of creating recovery points.
+
+| Notes | Index base ms | Index v0.6 ms | Search base ms | Search v0.6 ms | Peak base MiB | Peak v0.6 MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 1.721 | 1.489 | 0.010 | 0.010 | 11.875 | 11.875 |
+| 1000 | 5.255 | 5.205 | 0.202 | 0.207 | 11.875 | 12.080 |
+| 5000 | 24.234 | 25.997 | 1.502 | 1.458 | 34.436 | 35.301 |
+| 10000 | 59.760 | 54.857 | 3.736 | 3.922 | 63.459 | 64.260 |
+| 25000 | 136.368 | 137.971 | 10.778 | 11.168 | 151.188 | 152.256 |
+| 50000 | 270.512 | 288.512 | 22.638 | 23.272 | 297.918 | 298.867 |
+| 100000 | 591.797 | 582.255 | 47.247 | 45.250 | 589.754 | 590.697 |

@@ -1,4 +1,4 @@
-# Manual Git Sync v0.5
+# Git Sync v0.6
 
 The [native view](../src/sync_view.blood), command palette and shortcut
 feed the same [panel state](../src/sync_panel.blood). Each vault starts
@@ -21,7 +21,42 @@ images, uncertain writes and larger updates use the normal vault rescan.
 This work and settings writes still run on the window thread. A large
 rescan may delay rendering. Check status after external edits.
 
-## State transitions
+## Scheduled operations
+
+The [scheduler](../src/sync_scheduler.blood) keeps one monotonic clock
+state per open vault. The existing event loop supplies timestamps. No
+polling thread or persistent Git process runs between operations. A
+deadline is eligible at the next event or idle wake. Scheduled checks
+coalesce startup, interval, focus and saved-edit events. The quiet
+period starts after the last local save. Reloads from Git do not schedule
+another save. Missed periods collapse into one run.
+
+A single slot serves scheduled work, manual requests and shutdown.
+A background task can be interrupted by input, pending editor jobs,
+Escape or a manual request. The window continues handling events and
+defers the first requested manual action until the task releases its
+resources. A nonblocking file lock in the recovery directory serializes
+operations across windows using that directory. Repository locks and
+the original compare-before-write checks remain in force.
+
+The [automatic engine](../src/sync_automatic.blood) fetches before
+creating a local commit to avoid starting a divergent history. It checks
+the saved enrollment again before applying or publishing. Fast-forwards
+and local commits go through the existing backup and locked application
+path. Only a new single-parent commit created by that run may be
+published. A failed upload leaves its local commit for manual review.
+Conflict detection attempts to preserve the three versions for inspection.
+The engine never automatically resolves a divergence.
+
+A timeout, unavailable connection or busy lock causes retries at 10, 20,
+40, 80, 160 and then 300 seconds. Success clears the backoff. Unsafe
+states suspend the scheduler for review. Pause and resume after fixing
+the cause. On close, normal editor save checks run first. An in-flight
+run receives cancellation instead of starting a second job. A new exit
+attempt requests cancellation after four seconds. Cleanup and local
+filesystem calls can add time to that budget.
+
+## Manual state transitions
 
 The [manual engine](../src/sync_manual.blood) separates a preview from
 a confirmed operation. The caller owns the editor state and presents the
