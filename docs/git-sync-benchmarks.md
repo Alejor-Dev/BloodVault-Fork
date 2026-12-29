@@ -1,4 +1,6 @@
-# Git Sync v0.1 Linux baseline
+# Git Sync Linux measurements
+
+## v0.1 baseline
 
 Compared BloodVault 0.6.0 at `a2123c6` with the lab at `b9e3c4a` on
 Debian 13 x86-64, four CPU equivalents and a 16 GiB memory limit.
@@ -37,3 +39,48 @@ These are CLI runs. They exclude a graphical session, network and Git.
 | 25000 | 107.822 | 109.568 | 10.219 | 10.135 | 151.9 | 151.9 |
 | 50000 | 252.122 | 236.630 | 22.695 | 22.159 | 298.7 | 298.5 |
 | 100000 | 514.623 | 515.423 | 44.454 | 43.119 | 590.6 | 590.4 |
+
+## v0.2 verification
+
+Repeated on the same Linux toolchain with Git 2.56.1 and Blood 0.0.25.
+The starting revision was `4be2666`. The tested provider was `75574c7`.
+The editor still reports BloodVault 0.6.0.
+
+| Check | Result |
+| --- | --- |
+| Full lab before changes | 157 passed, 0 failed, 0 skipped |
+| Blood check and native build | Both passed |
+| Default suite after changes | 157 passed, 0 failed, 8 opt-in skips |
+| Full offline lab after changes | 165 passed, 0 failed, 0 skipped |
+| Native lab with optional GitHub check | 8 passed, 0 failed, 0 skipped |
+| Xvfb, software Vulkan, Git absent from PATH | Opened and rendered the generated 100-note vault |
+
+The [harness](../tools/sync_lab.py) compared the paths and SHA-256 digests
+of 436 protected files before and after each final lab run. All matched.
+Only the designated download clone's object directory, upstream ref and
+its reflog were excluded. Tests checked that the tracking ref advanced to
+the expected tip, HEAD stayed fixed, a second fetch was a no-op and a
+backward history was rejected. Staged changes, unsafe config, a busy
+lock and an interrupted merge were tested separately.
+
+The online case cloned the public fork and checked a matching upstream
+over anonymous HTTPS. Actual object transfer to advance a tracking ref
+was exercised with the local bare remote. No private credentials, real
+SSH exchange, Windows, macOS, live Obsidian session or destructive recovery
+were tested. The smoke check did not exercise every editor interaction.
+
+The new binary matched the original byte for byte, including size and
+SHA-256 shown above. Using the same paired method, the following medians
+measure the editor CLI with the provider inactive. Variation between the
+identical executables cannot be attributed to the provider. Active scan,
+authentication and network costs remain unmeasured.
+
+| Notes | Index base ms | Index v0.2 ms | Search base ms | Search v0.2 ms | Peak base MiB | Peak v0.2 MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 1.235 | 1.320 | 0.010 | 0.009 | 11.9 | 11.9 |
+| 1000 | 5.133 | 5.348 | 0.223 | 0.245 | 11.9 | 11.9 |
+| 5000 | 25.522 | 24.103 | 1.395 | 1.524 | 34.7 | 35.1 |
+| 10000 | 42.715 | 48.288 | 3.208 | 3.198 | 63.7 | 64.2 |
+| 25000 | 113.260 | 115.181 | 9.912 | 10.377 | 151.6 | 151.8 |
+| 50000 | 243.464 | 238.973 | 22.203 | 21.341 | 298.2 | 298.4 |
+| 100000 | 549.977 | 526.951 | 45.718 | 44.665 | 589.9 | 590.5 |

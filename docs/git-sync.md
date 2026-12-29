@@ -1,72 +1,84 @@
-# Git Sync v0.1 developer lab
+# Git Sync v0.2 developer lab
 
-The native probe reads the current branch, its remote-tracking ref and the
-number of commits unique to each side. It only runs in tests. The app has no
-sync controls, network activity or Git requirement from this experiment.
+The optional Blood provider can inspect a checkout, clone a confirmed
+GitHub branch into a new folder and refresh the upstream tracking ref.
+Only native tests call it. The editor has no sync UI or background jobs.
+Opening, saving and searching notes still work independently of Git.
 
-## Reproduce the checks
+Use disposable test data. A fetch can advance the tracking ref while
+the editor continues to see the old files. There is no command to apply
+remote changes to a live vault, commit local notes or publish them.
 
-Use the [BloodVault build instructions](../README.md#build) and Blood 0.0.25.
-The [Linux workflow](../.github/workflows/ports.yml) lists the native headers,
-Clang and wgpu configuration. The optional lab also uses Git and Python 3
-(standard library only). Use a recent Git with `--no-lazy-fetch` support.
+## Run the checks
 
-From the project root, run these commands in a development environment with
-the required libraries available to both the build and test executables.
+Follow the [build instructions](../README.md#build) with Blood 0.0.25.
+The [Linux workflow](../.github/workflows/ports.yml) covers the native
+headers, Clang and wgpu. The lab also needs Python 3 (standard library)
+and a recent Git supporting `--no-lazy-fetch`. See the
+[verified toolchain and results](git-sync-benchmarks.md#v02-verification).
 
 ```sh
 blood pkg fetch
-blood check
+blood check --all-errors
 blood build -o dist/bloodvault
 blood test src
 python3 tools/sync_lab.py
 python3 tools/sync_lab.py --full
 ```
 
-The ordinary suite skips four lab tests. The Python harness runs those tests
-in native mode, or runs the whole suite with the fixtures available when
-given `--full`. It disables the Blood verdict cache. It accepts no vault URL
-or path. Do not set the internal `BV_SYNC_*` variables yourself.
+The ordinary suite skips eight integration tests. The first Python command
+runs just those tests. The second runs the complete suite with temporary
+repositories and the verdict cache disabled. Both work offline once the
+build dependencies are installed. The harness takes no vault or credential
+arguments. Leave the internal `BV_SYNC_*` environment variables unset.
 
-## What runs
+For an optional network check, run `python3 tools/sync_lab.py --github`.
+This also clones the public `feature/github-sync` branch of
+`Alejor-Dev/BloodVault-Fork` over anonymous HTTPS, checks the upstream
+and a source file, then requests a refresh. It contacts GitHub and
+downloads the remote branch as it exists at test time. It never publishes
+the local implementation.
 
-[The harness](../tools/sync_lab.py) creates a temporary seed, a bare repository
-and three independent clones. Setup uses local file transport only, a
-synthetic identity and isolated Git configuration. All clones track
-`cloud/notes/índice`. Setup finishes before the first integrity snapshot.
+## Provider workflow
 
-| Clone | Ahead | Behind | Fixture |
+1. Call [detect](../src/sync_git.blood) in a trusted process environment.
+   Keep the absolute executable path and Git version. Run Git operations
+   away from the UI thread and supply a cancellation token.
+2. For an existing checkout call [status](../src/sync_status.blood) with
+   the canonical root. The result includes the active branch, remote name,
+   upstream ref, cached ahead and behind counts, and the GitHub URL when
+   accepted. Each change carries Git's two status columns, path, previous
+   path for moves or copies, and a conservative protection flag.
+3. Before a network operation, confirm the repository, branch, visibility
+   and authentication method with the user. For an existing checkout,
+   pass the confirmed URL to [fetch](../src/sync_transfer.blood).
+   For a new checkout call `clone_confirmed` with a new absolute destination
+   under a trusted parent outside other checkouts.
+4. Read the returned report again before making any later decision.
+   Counts can become stale. Divergent commits alone cannot tell whether
+   two versions of a note have a content conflict.
+
+## Multiple devices and Obsidian
+
+The [lab](../tools/sync_lab.py) seeds a temporary bare repository and
+independent clones tracking `cloud/notes/índice`. No global Git identity
+or personal vault is used.
+
+| Device | Ahead | Behind | Example |
 | --- | ---: | ---: | --- |
-| A | 1 | 0 | Fast-forwarded during setup, then edited locally |
-| B | 0 | 1 | Staged and unstaged versions of one note, plus an ignored file |
-| C | 1 | 1 | Concurrent edits to the same note |
+| A | 1 | 0 | Local commit after a fast-forward during setup |
+| B | 0 | 1 | Staged and unstaged edits of the same note, ignored trash |
+| C | 1 | 1 | Concurrent edits of the same note |
 
-[Blood tests](../src/sync_git_tests.blood) run [the probe](../src/sync_git.blood)
-on a scoped worker and return its result via a bounded channel. The test
-joins this worker. No UI event loop participates. The tests also read B with
-BloodVault's disk and index code. The harness compares relative paths and
-SHA-256 digests of all regular files, including Git metadata, before and
-after testing. It removes the temporary directory on exit.
+The tests compare a CRLF note with frontmatter, a wikilink and a tag,
+a binary attachment, `.gitignore` and explicitly allowed Obsidian settings
+byte for byte after cloning. The normal disk reader and index see B's
+working copy. The lab exercises renames, deletions and untracked files.
+It does not run Obsidian or its Git plugin. Do not run another sync
+client concurrently on a shared checkout.
 
-## Boundaries
-
-* The caller supplies an absolute trusted Git executable and an ordinary
-  disposable checkout. Git receives fixed arguments and a replacement
-  environment. The subprocess has no terminal input. Its stderr is discarded.
-* The probe accepts up to 16 KiB of UTF-8 stdout per command. It requests
-  termination on overflow, cancellation or a five-second command deadline.
-  Tests use controlled children for timeouts, invalid bytes, noisy stderr,
-  nonzero exit and cancellation after a startup signal.
-* The two read operations use local refs and may observe different instants.
-  The upstream can be stale. Counts say nothing about uncommitted files,
-  remote availability or merge safety. A divergent history is not proof
-  of a content conflict.
-* This is limited to trusted test repositories. The probe does not audit the
-  full Git configuration, nested repositories, external filters, worktree
-  changes or concurrent writers. Never use this result to authorize writes.
-* The next stage needs configuration and path validation, repository operation
-  detection, staged and unstaged status, and authentication diagnostics.
-  Backups, unsaved-buffer protection and recovery must precede remote updates
-  to a live vault.
-
-See the [Linux measurements](git-sync-benchmarks.md) for the build and test results.
+See [security and authentication](git-sync-security.md) and
+[diagnostics](git-sync-troubleshooting.md). Before introducing manual
+sync, implement backups, unsaved-buffer checks, an explicit file policy,
+conflict stops and recovery tests. Automatic sync and account management
+are outside this prototype.
