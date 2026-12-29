@@ -104,7 +104,7 @@ priv fn layout(root: str, stop: std.tasks.CancelToken) needs { std.sys.Fs, std.t
                 ".git/merge_head" | ".git/rebase-merge" | ".git/rebase-apply" | ".git/sequencer" |
                 ".git/cherry_pick_head" | ".git/revert_head" | ".git/bisect_start" | ".git/index.lock" |
                 ".git/head.lock" | ".git/config.lock" => fail .PendingOperation
-                ".git/shallow" | ".gitmodules" | ".git/commondir" | ".git/objects/info/alternates" |
+                ".git/info/grafts" | ".git/shallow" | ".gitmodules" | ".git/commondir" | ".git/objects/info/alternates" |
                 ".git/objects/info/http-alternates" | ".git/info/sparse-checkout" | ".git/worktrees" => fail .UnsupportedConfig
                 _ => {}
             }

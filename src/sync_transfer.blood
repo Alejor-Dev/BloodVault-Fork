@@ -108,11 +108,16 @@ priv fn advertised(git: str, root: str, remote: Endpoint, branch: str, stop: std
 }
 
 priv fn fetch_from(git: str, root: str, remote: Endpoint, stop: std.tasks.CancelToken) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
-    let config = preflight(git, root, stop)?
+    let _ = preflight(git, root, stop)?
     // Cooperative across BloodVault instances. Do not create a lock in the vault.
     let fd = std.sys.Fs.open(std.path.join(root, ".git/config"), .ReadNonBlockNoFollow) catch { _ => fail .InvalidRoot }
     defer std.sys.close_quiet(move fd)
     std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { _ => fail .Busy }
+    fetch_locked(git, root, remote, stop)?
+}
+
+priv fn fetch_locked(git: str, root: str, remote: Endpoint, stop: std.tasks.CancelToken) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let config = preflight(git, root, stop)?
     let before = describe(git, root, config, stop)?
     if before.conflicted { fail .Conflict }
     if before.staged { fail .Staged }

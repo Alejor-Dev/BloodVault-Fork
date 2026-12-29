@@ -1,0 +1,77 @@
+namespace vault.sync_git
+
+test "manual policy defaults to disabled and never selects settings or plugins" {
+    assert !allowed("note.md", "A", Policy {})
+    let notes = Policy { enabled: true }
+    assert allowed("Carpeta/Índice.md", "M", notes)
+    assert !allowed("image.png", "A", notes) && !allowed("note.md", "D", notes)
+    let opt = Policy { enabled: true, attachments: true, deletions: true }
+    assert allowed("image.png", "A", opt) && allowed("note.md", "D", opt)
+    for path in ["../a.md", ".obsidian/p.md", "node_modules/pkg/n.md", "cache/x.md",
+        ".trash/X.md", "plugins/x.md", "hidden/.config.md", "private.pem", "NUL.md"] {
+        assert !allowed(path, "A", opt)
+    }
+}
+
+priv fn device(root: str) -> vault.app.State {
+    let state = vault.app.State.new()
+    state.root = root.clone()
+    state
+}
+
+test "sync lab rejects disabled, staged, pending, dirty and divergent checkouts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let remote = fixture_remote(root)
+        let policy = Policy { enabled: true }
+        assert (try { preview_from(git, device("$root/A"), remote, Policy {}, stop)? }) is .Err(.Disabled)
+        assert (try { preview_from(git, device("$root/B"), remote, policy, stop)? }) is .Err(.Staged)
+        assert (try { preview_from(git, device("$root/pending"), remote, policy, stop)? }) is .Err(.PendingOperation)
+        assert (try { preview_from(git, device("$root/C"), remote, policy, stop)? }) is .Err(.Diverged)
+        assert preview_from(git, device("$root/A"), remote, policy, stop)?.action == .Ahead
+        let state = device("$root/A")
+        state.show("Home & ideas.md", vault.disk.open(state.root, "Home & ideas.md")?, true, .None, false, .None)
+        state.tabs[0].dirty = true
+        assert (try { preview_from(git, state, remote, policy, stop)? }) is .Err(.Unsaved)
+        state.tabs[0].held = true
+        assert (try { request_save(mut state, policy)? }) is .Err(.Unsaved)
+        state.tabs[0].held = false
+        request_save(mut state, policy)?
+        assert state.jobs.len() == 1
+    }
+}
+
+test "sync lab verifies external recovery bytes and refuses stale previews" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let remote = fixture_remote(root)
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "source")
+        let _ = clone_from(git, path, remote, "notes/índice", true, stop)?
+        let state = device(path)
+        let policy = Policy { enabled: true }
+        assert preview_from(git, state, remote, policy, stop)?.action == .Current
+        std.sys.Fs.write("$path/.obsidian/app.json", std.bytes.of_str("{}"))?
+        std.sys.Fs.write("$path/image.bin", std.bytes.of_str("new"))?
+        assert preview_from(git, state, remote, policy, stop)?.action == .Excluded
+        std.sys.Fs.write("$path/New.md", std.bytes.of_str("changed"))?
+        let plan = preview_from(git, state, remote, policy, stop)?
+        assert plan.action == .Commit && plan.files.len() == 1 && plan.excluded.len() == 2
+        assert (try { backup(plan, path, stop)? }) is .Err(.UnsafePath)
+        let folder = backup(plan, tmp.path(), stop)?
+        assert fingerprint(folder, "files/New.md")? == plan.files[0].digest
+        assert std.sys.Fs.exists("$folder/manifest.tsv")?
+        assert !std.sys.Fs.exists("$folder/files/.obsidian")?
+        std.sys.Fs.write("$path/New.md", std.bytes.of_str("edited during preview"))?
+        assert (try { backup(plan, tmp.path(), stop)? }) is .Err(.Changed)
+    }
+}

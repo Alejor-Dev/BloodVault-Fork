@@ -1,0 +1,163 @@
+/// Manual sync is a two-step operation. Preview never changes notes.
+/// A caller must display the paths and confirm that exact preview.
+namespace vault.sync_git
+
+@derive(Copy, Eq, Show)
+pub struct Policy {
+    pub enabled: bool = false
+    pub attachments: bool = false
+    pub deletions: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Action { Current, Commit, FastForward, Ahead, Excluded }
+
+@derive(Eq)
+pub struct Entry {
+    pub path: str
+    pub kind: str
+    pub digest: str
+}
+
+@derive(Eq)
+pub struct Plan {
+    pub root: str
+    pub url: str
+    pub tracking: Tracking
+    pub head: str
+    pub target: str
+    pub action: Action
+    pub files: Vec<Entry>
+    pub excluded: Vec<str>
+    policy: Policy
+    index_digest: str
+    config_digest: str
+}
+
+pub struct Receipt {
+    pub action: Action
+    pub head: str
+    pub tracking: Tracking
+    pub backup: str
+    pub finished_ns: i64
+    approved: Plan
+}
+
+/// Let the normal job loop finish saving before a preview. A held tab
+/// requires user intervention. Never force a save or discard a buffer.
+pub fn request_save(mut state: vault.app.State, policy: Policy) fails { Problem } {
+    if !policy.enabled { fail .Disabled }
+    for tab in state.tabs { if tab.held { fail .Unsaved } }
+    if !state.jobs.is_empty() { fail .Busy }
+    state.autosave()
+}
+
+priv fn ready(state: vault.app.State, policy: Policy) fails { Problem } {
+    if !policy.enabled { fail .Disabled }
+    if state.root.is_empty() { fail .InvalidRoot }
+    if state.dirty_tabs() != 0 { fail .Unsaved }
+    for tab in state.tabs { if tab.held { fail .Unsaved } }
+    if !state.jobs.is_empty() { fail .Busy }
+}
+
+priv fn allowed(path: str, kind: str, policy: Policy) -> bool {
+    if !policy.enabled || (kind == "D" && !policy.deletions) { return false }
+    if kind != "A" && kind != "D" && kind != "M" { return false }
+    if vault.path.clean(path) is .Some(same) && same == path {} else { return false }
+    for part in std.text.lower(path).split("/") {
+        if vault.path.is_ignored_dir(part) || part == "plugins" || part == "cache" ||
+            part == "tmp" || part == "temp" || part == "credentials" || part == "secrets" { return false }
+    }
+    vault.path.is_markdown(path) || (policy.attachments && vault.path.is_picture(path))
+}
+
+priv fn check_index(git: str, root: str, stop: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let lines = local(git, root, ["ls-files", "-v", "-z"], stop, LIST_LIMIT)?
+    for row in lines.split("\u{0}") {
+        // Skip-worktree, assume-unchanged or unmerged index entries hide edits.
+        if !row.is_empty() && !row.starts_with("H ") { fail .UnsupportedConfig }
+    }
+}
+
+priv fn differences(git: str, root: str, from: str, to: str, stop: std.tasks.CancelToken) -> Vec<Entry> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let data = local(git, root, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+        "--name-status", "-z", from.clone(), to.clone(), "--"], stop, LIST_LIMIT)?
+    let parts = data.split("\u{0}")
+    let out: Vec<Entry> = []
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        if i + 2 >= parts.len() { fail .InvalidOutput }
+        out.push(Entry { kind: parts[i].clone(), path: parts[i + 1].clone(), digest: "" })
+        i += 2
+    }
+    out
+}
+
+priv fn snapshot_plan(git: str, root: str, remote: Endpoint, policy: Policy, stop: std.tasks.CancelToken) -> Plan needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    if !policy.enabled { fail .Disabled }
+    let config = preflight(git, root, stop)?
+    let report = describe(git, root, config, stop)?
+    if report.conflicted { fail .Conflict }
+    if report.staged { fail .Staged }
+    if setting(config, "remote.${report.remote}.url")? != remote.url { fail .UnsupportedRemote }
+    check_index(git, root, stop)?
+    let head = tip(git, root, "HEAD", stop)?
+    let target = tip(git, root, report.tracking.upstream, stop)?
+    let behind = report.tracking.behind > 0
+    let ahead = report.tracking.ahead > 0
+    if ahead && behind {
+        let _ = local(git, root, ["merge-base", head.clone(), target.clone()], stop) catch {
+            Problem.Rejected { code: 1 } => fail .Unrelated
+            why => fail why
+        }
+        fail .Diverged
+    }
+    let files: Vec<Entry> = []
+    let excluded: Vec<str> = []
+    let action = if ahead { Action.Ahead } else { Action.Current }
+    if behind {
+        if !report.changes.is_empty() { fail .Conflict }
+        let tree = local(git, root, ["ls-tree", "-rz", "--full-tree", target.clone()], stop, LIST_LIMIT)?
+        check_tree(tree, true)?
+        for change in differences(git, root, head, target, stop)? {
+            if !allowed(change.path, change.kind, policy) { fail .Protected }
+            let digest = fingerprint(root, change.path)?
+            if (change.kind == "A") != digest.is_empty() { fail .Conflict }
+            files.push(Entry { path: change.path.clone(), kind: change.kind.clone(), digest })
+        }
+        action = .FastForward
+    } else {
+        for change in report.changes {
+            let kind = match change.xy {
+                "??" => "A"
+                " M" => "M"
+                " D" => "D"
+                _ => fail .Protected
+            }
+            if !allowed(change.path, kind, policy) {
+                excluded.push(change.path.clone())
+                continue
+            }
+            let digest = fingerprint(root, change.path)?
+            if (kind == "D") != digest.is_empty() { fail .Changed }
+            files.push(Entry { path: change.path.clone(), kind, digest })
+        }
+        if !files.is_empty() { action = .Commit }
+        else if !excluded.is_empty() && !ahead { action = .Excluded }
+    }
+    if files.len() > 128 { fail .TooLarge }
+    Plan { root: root.clone(), url: remote.url.clone(), tracking: report.tracking.clone(),
+        head, target, action, files, excluded, policy,
+        index_digest: fingerprint(root, ".git/index")?, config_digest: fingerprint(root, ".git/config")? }
+}
+
+priv fn preview_from(git: str, state: vault.app.State, remote: Endpoint, policy: Policy, stop: std.tasks.CancelToken) -> Plan needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    ready(state, policy)?
+    let _ = fetch_from(git, state.root, remote, stop)?
+    snapshot_plan(git, state.root, remote, policy, stop)?
+}
+
+pub fn preview(git: str, state: vault.app.State, url: str, auth: Auth, policy: Policy, stop: std.tasks.CancelToken) -> Plan needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    ready(state, policy)?
+    preview_from(git, state, github(url, auth)?, policy, stop)?
+}

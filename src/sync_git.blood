@@ -7,7 +7,8 @@ pub enum Problem {
     InvalidRoot, Subdirectory, Nested, UnsafePath, UnsupportedConfig, PendingOperation,
     Unavailable, TimedOut, Cancelled, TooLarge, InvalidOutput, Rejected { code: u8 }, Interrupted,
     Detached, NoUpstream, UnsupportedRemote, Staged, Conflict, Busy, DestinationExists,
-    MissingBranch, AuthenticationRequired, Offline, AccessDenied, Changed, Protected, Unrelated
+    MissingBranch, AuthenticationRequired, Offline, AccessDenied, Changed, Protected, Unrelated,
+    Disabled, Unsaved, Diverged, BackupFailed, RecoveryRequired, MissingIdentity, NotApproved
 }
 
 @derive(Eq, Show)
@@ -82,15 +83,20 @@ priv fn command(git: str, root: str, repo: bool) -> std.sys.Command {
     cmd.cwd = root.clone()
     cmd.env = .Some(["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=", "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=", "LC_ALL=C"])
     cmd.timeout_ns = BUDGET_NS
-    cmd.args = ["--no-pager", "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects",
+    cmd.args = ["--literal-pathspecs", "--no-pager", "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects",
         "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
         "-c", "submodule.recurse=false", "-c", "gc.auto=0"]
     if repo { cmd.args.push("--git-dir=.git"); cmd.args.push("--work-tree=.") }
     cmd
 }
 
-priv fn local(git: str, root: str, args: Vec<str>, stop: std.tasks.CancelToken, limit: u64 = OUTPUT_LIMIT, repo: bool = true) -> str needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { Problem } {
+priv fn local(git: str, root: str, args: Vec<str>, stop: std.tasks.CancelToken, limit: u64 = OUTPUT_LIMIT, repo: bool = true, index: str = "") -> str needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { Problem } {
     let cmd = command(git, root, repo)
+    if !index.is_empty() {
+        let env = cmd.env ?? []
+        env.push("GIT_INDEX_FILE=$index")
+        cmd.env = .Some(move env)
+    }
     for a in args { cmd.args.push(a.clone()) }
     match capture(cmd, stop, limit) {
         .Ok(text) => text.clone()

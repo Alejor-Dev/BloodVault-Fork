@@ -1,0 +1,57 @@
+/// Recovery points are independent of the object database and a network
+/// connection. Leave an incomplete directory for inspection on any error.
+namespace vault.sync_git
+
+priv const IMAGE_LIMIT: u64 = 33554432
+
+priv fn digest_of(data: std.bytes.Bytes) -> str {
+    std.enc.hex_32(std.crypto.sha256(data.view_of()))
+}
+
+priv fn fingerprint(root: str, name: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let path = std.path.join(root, name)
+    if !(std.sys.Fs.exists(path) catch { _ => fail .UnsafePath }) { return "" }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, IMAGE_LIMIT) catch { _ => fail .BackupFailed }
+    digest_of(bytes)
+}
+
+priv fn store_verified(path: str, data: std.bytes.Bytes) needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.write_durable(path, data.view_of(), .Stable) catch { _ => fail .BackupFailed }
+    let copy = std.sys.Fs.read_regular_bounded_nofollow(path, IMAGE_LIMIT) catch { _ => fail .BackupFailed }
+    if digest_of(copy) != digest_of(data) { fail .BackupFailed }
+}
+
+priv fn backup(plan: Plan, parent: str, stop: std.tasks.CancelToken) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    if !std.path.is_abs(parent) || vault.path.contains(plan.root, parent) { fail .UnsafePath }
+    let resolved = std.sys.Fs.resolve(parent) catch { _ => fail .BackupFailed }
+    if resolved != parent { fail .UnsafePath }
+    let now = std.sys.Clock.wall().ns
+    let folder = std.path.join(parent, "bloodvault-$now")
+    if ancestor_repo(folder)? { fail .Nested }
+    std.sys.Fs.create_dir_mode(folder, 448u32) catch { _ => fail .BackupFailed }
+    let index = std.sys.Fs.read_regular_bounded_nofollow("${plan.root}/.git/index", IMAGE_LIMIT) catch { _ => fail .BackupFailed }
+    if digest_of(index) != plan.index_digest { fail .Changed }
+    store_verified("$folder/index.before", index)?
+    let manifest = "BloodVault v0.3\nutc_ns\t$now\nroot\t${plan.root}\nbranch\t${plan.tracking.branch}\nhead\t${plan.head}\nupstream\t${plan.target}\nindex_sha256\t${plan.index_digest}\n"
+    let total: u64 = 0
+    for item in plan.files {
+        if stop.is_cancelled() { fail .Cancelled }
+        let name = item.path.clone()
+        if item.digest.is_empty() {
+            if !fingerprint(plan.root, name)?.is_empty() { fail .Changed }
+            manifest.push("${item.kind}\tabsent\t$name\n")
+            continue
+        }
+        let image = std.sys.Fs.read_regular_bounded_nofollow("${plan.root}/$name", IMAGE_LIMIT) catch { _ => fail .BackupFailed }
+        if digest_of(image) != item.digest { fail .Changed }
+        total += image.len()
+        if total > 134217728 { fail .TooLarge }
+        let path = "$folder/files/$name"
+        let dir = std.path.parent(path) catch { _ => fail .UnsafePath }
+        std.sys.Fs.make_dir_all(dir) catch { _ => fail .BackupFailed }
+        store_verified(path, image)?
+        manifest.push("${item.kind}\t${item.digest}\t$name\n")
+    }
+    store_verified("$folder/manifest.tsv", std.bytes.Bytes.from_vec(std.bytes.of_str(manifest)))?
+    folder
+}
