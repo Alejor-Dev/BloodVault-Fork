@@ -1,0 +1,161 @@
+/// Compare immutable Git objects. No index checkout or conflict markers.
+namespace vault.sync_git
+
+@derive(Copy, Eq, Show)
+pub enum Collision { LocalOnly, RemoteOnly, Identical, EditEdit, AddedTwice,
+    DeleteEdit, RenameEdit, RenameRename, CaseCollision, Binary, WorkingEdit }
+
+@derive(Eq)
+pub struct Comparison {
+    pub path: str
+    pub kind: Collision
+    pub base: str
+    pub ours: str
+    pub theirs: str
+    pub local_move: str
+    pub remote_move: str
+    pub working: str
+}
+
+@derive(Eq)
+pub struct Review {
+    pub root: str
+    pub branch: str
+    pub base: str
+    pub head: str
+    pub target: str
+    pub paths: Vec<Comparison>
+    pub dirty: bool
+    config: str
+    index: str
+}
+
+priv fn tree_ids(git: str, root: str, id: str, stop: std.tasks.CancelToken) -> std.Map<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let raw = local(git, root, ["ls-tree", "-rz", "--full-tree", id.clone()], stop, LIST_LIMIT)?
+    check_tree(raw, true)?
+    let entries: std.Map<str, str> = std.Map.new()
+    for row in raw.split("\u{0}") {
+        if row.is_empty() { continue }
+        let fields = row.split("\t")
+        let object = fields[0].split(" ")
+        if object.len() != 3 { fail .InvalidOutput }
+        let key = fields[1].clone()
+        entries.insert(key.clone(), if object[0] == "100644" { object_id(object[2])? } else { "executable" })
+    }
+    entries
+}
+
+priv fn moves(git: str, root: str, from: str, to: str, stop: std.tasks.CancelToken) -> std.Map<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let raw = local(git, root, ["diff", "--no-ext-diff", "--no-textconv", "--find-renames=50%",
+        "--diff-filter=R", "--name-status", "-z", from.clone(), to.clone(), "--"], stop, LIST_LIMIT)?
+    let entries: std.Map<str, str> = std.Map.new()
+    let parts = raw.split("\u{0}")
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        if i + 3 >= parts.len() || !parts[i].starts_with("R") { fail .InvalidOutput }
+        entries.insert(parts[i + 1].clone(), parts[i + 2].clone())
+        i += 3
+    }
+    entries
+}
+
+priv fn classify(base: str, ours: str, theirs: str, left: str, right: str, picture: bool) -> Collision {
+    if !left.is_empty() && !right.is_empty() && left != right { return .RenameRename }
+    if (!left.is_empty() && base != theirs && !theirs.is_empty()) ||
+        (!right.is_empty() && base != ours && !ours.is_empty()) { return .RenameEdit }
+    if ours == theirs { return .Identical }
+    if base == ours { return .RemoteOnly }
+    if base == theirs { return .LocalOnly }
+    if base.is_empty() { return .AddedTwice }
+    if ours.is_empty() || theirs.is_empty() { return .DeleteEdit }
+    if picture { .Binary } else { .EditEdit }
+}
+
+/// Use the cached upstream so a review can be reopened offline. Fetch
+/// separately before starting a new review when the network is available.
+pub fn compare(git: str, state: vault.app.State, policy: Policy, stop: std.tasks.CancelToken) -> Review needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    if !policy.enabled { fail .Disabled }
+    let root = state.root.clone()
+    let report = status(git, root, stop)?
+    if report.conflicted || report.staged { fail .Conflict }
+    check_index(git, root, stop)?
+    let head = tip(git, root, "HEAD", stop)?
+    let target = tip(git, root, report.tracking.upstream, stop)?
+    let bases = local(git, root, ["merge-base", "--all", head.clone(), target.clone()], stop) catch {
+        Problem.Rejected { code: 1 } => fail .Unrelated
+        why => fail why
+    }
+    if bases.trim().contains("\n") { fail .AmbiguousBase }
+    let base = object_id(bases)?
+    let original = tree_ids(git, root, base, stop)?
+    let ours = tree_ids(git, root, head, stop)?
+    let theirs = tree_ids(git, root, target, stop)?
+    let left = moves(git, root, base, head, stop)?
+    let right = moves(git, root, base, target, stop)?
+    let names: std.Set<str> = std.Set.new()
+    let paths: Vec<str> = []
+    let edits: std.Set<str> = std.Set.new()
+    for id in [head.clone(), target.clone()] {
+        for change in differences(git, root, base, id, stop)? {
+            if names.insert(change.path.clone()) { paths.push(change.path.clone()) }
+        }
+    }
+    for change in report.changes {
+        let _ = edits.insert(change.path.clone())
+        if names.insert(change.path.clone()) { paths.push(change.path.clone()) }
+    }
+    for tab in state.tabs {
+        if tab.dirty || tab.held {
+            let _ = edits.insert(tab.path.clone())
+            if names.insert(tab.path.clone()) { paths.push(tab.path.clone()) }
+        }
+    }
+    if paths.len() > 128 { fail .TooLarge }
+    paths.sort()
+    let items: Vec<Comparison> = []
+    for name in paths {
+        if !allowed(name, "M", policy) { fail .Protected }
+        let a = original.get(name) catch { NotFound {} => "" }
+        let b = ours.get(name) catch { NotFound {} => "" }
+        let c = theirs.get(name) catch { NotFound {} => "" }
+        if a == "executable" || b == "executable" || c == "executable" { fail .Protected }
+        let l = left.get(name) catch { NotFound {} => "" }
+        let r = right.get(name) catch { NotFound {} => "" }
+        let kind = classify(a, b, c, l, r, vault.path.is_picture(name))
+        if edits.contains(name) { kind = .WorkingEdit }
+        for other in paths {
+            if other != name && std.text.lower(other) == std.text.lower(name) { kind = .CaseCollision }
+        }
+        items.push(Comparison { path: name.clone(), kind, base: a, ours: b, theirs: c,
+            local_move: l, remote_move: r, working: fingerprint(root, name)? })
+    }
+    Review { root: root.clone(), branch: report.tracking.branch.clone(), base, head, target, paths: items,
+        dirty: !edits.is_empty(), config: fingerprint(root, ".git/config")?, index: fingerprint(root, ".git/index")? }
+}
+
+priv fn blob(git: str, root: str, id: str, stop: std.tasks.CancelToken) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let cmd = command(git, root, true)
+    cmd.args.push("cat-file")
+    cmd.args.push("blob")
+    cmd.args.push(object_id(id)?)
+    match capture_raw(cmd, stop, IMAGE_LIMIT) {
+        .Ok(data) => data.clone()
+        .Err(why) => fail why
+    }
+}
+
+/// Keep every side, including true absence, in a protected point. A
+/// deferred decision can be reopened even if upstream changes afterwards.
+pub fn preserve(git: str, state: vault.app.State, policy: Policy, review: Review, parent: str, stop: std.tasks.CancelToken) -> Point needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    if compare(git, state, policy, stop)? != review { fail .Changed }
+    let point = begin_point(git, state, parent, "conflict", stop)?
+    for row in review.paths {
+        for (role, id) in [("base", row.base.clone()), ("local", row.ours.clone()), ("remote", row.theirs.clone())] {
+            if id.is_empty() { absent(mut point, role, row.path) }
+            else { add_image(mut point, role, row.path, blob(git, review.root, id, stop)?)? }
+        }
+    }
+    if compare(git, state, policy, stop)? != review { fail .Changed }
+    seal_point(mut point)?
+    point
+}

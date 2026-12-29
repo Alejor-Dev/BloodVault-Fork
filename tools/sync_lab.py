@@ -99,6 +99,36 @@ def create_lab(root, executable):
     (root / "moves" / "new.md").write_bytes(b"new\n")
     (root / "moves" / ".obsidian" / "app.json").write_bytes(b'{"lab":true}\n')
     (root / "download" / "untouched.md").write_bytes(b"work in progress\n")
+    # Independent edits at two tips. The tracking ref advances by fetch only.
+    upstream = root / "peer"
+    mine = root / "resolve"
+    git(root, "init", "-q", "-b", BRANCH, "peer")
+    original = {"note.md": b"base", "delete.md": b"old", "picture.png": b"\xff\x00",
+                "move.md": b"first name", "split.md": b"second name"}
+    for name, content in original.items():
+        (upstream / name).write_bytes(content)
+    git(upstream, "add", "--", *original)
+    git(upstream, "commit", "-qm", "common ancestor")
+    git(root, "clone", "-q", "--no-local", "-o", "cloud", "peer", "resolve")
+    git(mine, "config", "user.name", "Lab")
+    git(mine, "config", "user.email", "lab@example.invalid")
+    for folder, label in ((upstream, "theirs"), (mine, "mine")):
+        git(folder, "mv", "split.md", label + ".md")
+        files = ["note.md", "picture.png", "new.md", "delete.md"]
+        if folder == mine:
+            git(folder, "mv", "move.md", "moved.md")
+            files.append("Path.md")
+        else:
+            files.extend(["move.md", "path.md"])
+        for name in files:
+            if name == "delete.md" and folder == upstream:
+                (folder / name).unlink()
+            else:
+                data = (label + "-" + name).encode()
+                (folder / name).write_bytes(data + (b"\x00\xff" if name == "picture.png" else b""))
+        git(folder, "add", "--", *files)
+        git(folder, "commit", "-qm", label)
+    git(mine, "fetch", "-q", "cloud")
     # Preserve a foreign staged change, an unstaged edit and an ignored file.
     b = root / "B"
     (b / NOTE).write_bytes(b"staged\n")
@@ -111,7 +141,7 @@ def create_lab(root, executable):
 def snapshot(root):
     # Include refs, index, objects, config, hidden and ignored files.
     def transfer_metadata(path):
-        # Allow only explicitly exercised changes in the three writable fixtures.
+        # Allow only explicitly exercised changes in writable fixtures.
         if path == Path("racing") / NOTE:
             return True  # A test edits the same file between preview and confirmation.
         if path == Path("incoming") / NOTE:
@@ -119,6 +149,14 @@ def snapshot(root):
         incoming = Path("incoming/.git")
         branch = Path("refs/heads") / BRANCH
         if path in {incoming / p for p in ("ORIG_HEAD", "index", "logs/HEAD", branch, Path("logs") / branch)}:
+            return True
+        merge = Path("resolve/.git")
+        if merge / "objects" in path.parents or path in {
+            merge / p for p in ("ORIG_HEAD", "index", "logs/HEAD", branch, Path("logs") / branch)
+        }:
+            return True
+        if path in {Path("resolve") / name for name in
+                    ("note.md", "delete.md", "remote.png", "new.md", "theirs.md")}:
             return True
         base = Path("download/.git")
         ref = Path("refs/remotes/cloud") / BRANCH
@@ -166,6 +204,12 @@ def main():
             raise SystemExit("Fast-forward did not reproduce the remote note.")
         if (root / "racing" / NOTE).read_bytes() != b"late edit\n":
             raise SystemExit("Concurrent edit lost.")
+        resolved = root / "resolve"
+        if (resolved / "delete.md").exists() or (resolved / "note.md").read_bytes() != b"reviewed\r\n":
+            raise SystemExit("Resolution did not match the approved deletion and edit.")
+        for dest, src in (("remote.png", "picture.png"), ("new.md", "new.md"), ("theirs.md", "theirs.md")):
+            if (resolved / dest).read_bytes() != (root / "peer" / src).read_bytes():
+                raise SystemExit("Resolution lost a remote version.")
         if args.github:
             print("Anonymous GitHub clone and fetch passed on the public fork.")
         print(f"A +1/-0, B +0/-1, C +1/-1. All {len(before)} protected files unchanged.")

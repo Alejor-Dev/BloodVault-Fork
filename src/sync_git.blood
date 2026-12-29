@@ -100,6 +100,8 @@ priv fn command(git: str, root: str, repo: bool) -> std.sys.Command {
 
 priv fn local(git: str, root: str, args: Vec<str>, stop: std.tasks.CancelToken, limit: u64 = OUTPUT_LIMIT, repo: bool = true, index: str = "") -> str needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { Problem } {
     let cmd = command(git, root, repo)
+    // check-ignore accepts literal file names but rejects pathspec magic.
+    if !args.is_empty() && args[0] == "check-ignore" { cmd.args[0] = "--no-pager" }
     if !index.is_empty() {
         let env = cmd.env ?? []
         env.push("GIT_INDEX_FILE=$index")
