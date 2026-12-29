@@ -48,6 +48,8 @@ test "sync lab reopens a held buffer and restores selected binary and text copie
         assert history(tmp.path(), path)?.len() == 2
         std.sys.Fs.write("${point.folder}/drafts/$name", std.bytes.of_str("corrupt"))?
         assert (try { reopen(point.folder, path)? }) is .Err(.CorruptBackup)
+        let available = catalog(tmp.path(), path)?
+        assert available.valid.len() == 1 && available.unavailable.len() == 1
         assert fingerprint(path, name)? == draft.digest
     }
 }
@@ -99,5 +101,36 @@ test "sync lab recovers each side of interrupted ref installation and refuses fo
             }
             assert checked_text("$path/New.md")? == "keep this!\n"
         }
+    }
+}
+
+test "sync lab retention pins unresolved conflicts and archives older verified snapshots" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let active = std.path.join(tmp.path(), "active")
+        let archive = std.path.join(tmp.path(), "archive")
+        std.sys.Fs.create_dir(active)?
+        std.sys.Fs.create_dir(archive)?
+        let policy = Policy { enabled: true }
+        let state = device("$root/C")
+        let review = compare(git, state, policy, stop)?
+        let pending = preserve(git, state, policy, review, active, stop)?
+        let first = checkpoint(git, state, policy, active, stop)?
+        let _ = checkpoint(git, state, policy, active, stop)?
+        assert rotation_preview(active, state.root, Retention {})?.expired.is_empty()
+        let plan = rotation_preview(active, state.root, Retention { keep: 1 })?
+        assert plan.protected_count == 1 && plan.expired.len() == 1 && plan.expired[0].seal == first.seal
+        assert rotation_preview(active, state.root, Retention { bytes: 1 })?.expired.len() == 1
+        archive_confirmed(plan, archive)?
+        assert history(archive, state.root)?[0].seal == first.seal
+        assert history(active, state.root)?.len() == 2
+        assert interruption(git, state.root, pending.folder, stop)? == .Deferred
+        assert (try { archive_confirmed(plan, archive)? }) is .Err(.Changed)
     }
 }

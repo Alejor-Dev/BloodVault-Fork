@@ -1,0 +1,65 @@
+/// Retention applies to the active set. Moving expired points to a separate
+/// archive is explicit and reversible. There is no automatic deletion.
+namespace vault.sync_git
+
+@derive(Copy, Eq)
+pub struct Retention {
+    pub keep: u64 = 20
+    pub days: u64 = 30
+    pub bytes: u64 = 2147483648
+}
+
+@derive(Eq)
+pub struct Rotation {
+    pub expired: Vec<Point>
+    pub protected_count: u64
+    pub retained_bytes: u64
+    pub unavailable: Vec<str>
+    parent: str
+    root: str
+    policy: Retention
+}
+
+pub fn rotation_preview(parent: str, root: str, policy: Retention) -> Rotation needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    if policy.keep == 0 || policy.days == 0 || policy.days > 36500 || policy.bytes == 0 { fail .NotApproved }
+    let found = catalog(parent, root)?
+    let now = std.sys.Clock.wall().ns
+    let used: u64 = 0
+    let kept: u64 = 0
+    let pinned: u64 = 0
+    let expired: Vec<Point> = []
+    for point in found.valid {
+        let protect = !point.completed || point.created > now || point.created <= 0
+        if protect {
+            used += point.size
+            pinned += 1
+        }
+    }
+    for point in found.valid {
+        if !point.completed || point.created > now || point.created <= 0 { continue }
+        let age = (now - point.created).to_u64() / 86400000000000
+        if kept > 0 && (kept >= policy.keep || age >= policy.days || used + point.size > policy.bytes) {
+            expired.push(point.clone())
+        } else {
+            kept += 1
+            used += point.size
+        }
+    }
+    Rotation { expired, protected_count: pinned, retained_bytes: used, unavailable: found.unavailable.clone(),
+        parent: parent.clone(), root: root.clone(), policy }
+}
+
+/// Both directories must be trusted and on the same filesystem. On error,
+/// rescan both. Previously moved points remain valid in the archive.
+pub fn archive_confirmed(plan: Rotation, archive: str) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    external(plan.root, archive)?
+    if vault.path.contains(plan.parent, archive) || vault.path.contains(archive, plan.parent) { fail .UnsafePath }
+    if rotation_preview(plan.parent, plan.root, plan.policy)? != plan { fail .Changed }
+    for point in plan.expired {
+        let dest = std.path.join(archive, "bloodvault-${point.created}")
+        if std.sys.Fs.exists(dest) catch { _ => fail .UnsafePath } { fail .DestinationExists }
+        if !point.completed || reopen(point.folder, plan.root)? != point { fail .Changed }
+        std.sys.Fs.rename(point.folder, dest) catch { _ => fail .BackupFailed }
+        if reopen(dest, plan.root)?.seal != point.seal { fail .CorruptBackup }
+    }
+}
