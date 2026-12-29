@@ -12,6 +12,7 @@ pub struct Change {
 pub struct Report {
     pub tracking: Tracking
     pub remote: str
+    pub github_url: Option<str> = .None
     pub changes: Vec<Change>
     pub staged: bool = false
     pub conflicted: bool = false
@@ -170,6 +171,11 @@ priv fn describe(git: str, root: str, config: Vec<Setting>, stop: std.tasks.Canc
     }
     if tracking.branch != head.trim() || tracking.upstream != "refs/remotes/$remote/${target[11..]}" { fail .Changed }
     let report = Report { tracking, remote, changes: [] }
+    let url = setting(config, "remote.${report.remote}.url")?
+    let auth = if url.starts_with("https://") { Auth.Anonymous } else { Auth.Ssh }
+    if (try { github(url, auth)? }).ok() is .Some(endpoint) {
+        report.github_url = .Some(endpoint.url.clone())
+    }
     let raw = local(git, root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--renames"], stop, LIST_LIMIT)?
     changes(raw, mut report)?
     report

@@ -1,4 +1,4 @@
-"""Exercise Blood's local Git probe with three disposable checkouts, offline."""
+"""Exercise the Git provider on synthetic repositories. Offline by default."""
 
 import argparse
 import hashlib
@@ -55,10 +55,15 @@ def create_lab(root, executable):
     git(root, "clone", "-q", "--bare", "--no-local", "seed", "remote.git")
     for device in ("A", "B", "C"):
         git(root, "clone", "-q", "--no-local", "-o", "cloud", "remote.git", device)
+    git(root, "clone", "-q", "--no-local", "-o", "cloud", str(remote), "download")
     edit(seed, "remote edit")
     git(remote, "fetch", "-q", str(seed), f"refs/heads/{BRANCH}:refs/heads/{BRANCH}")
     for device in ("A", "B", "C"):
         git(root / device, "fetch", "-q", "cloud")
+    # Simulate a remote tip behind the last observed commit without a force update.
+    git(root, "clone", "-q", "--no-local", "-o", "cloud", str(remote), "rewritten")
+    edit(root / "rewritten", "previously observed tip")
+    git(root / "rewritten", "update-ref", f"refs/remotes/cloud/{BRANCH}", "HEAD")
     git(root / "A", "merge", "-q", "--ff-only", "@{upstream}")
     edit(root / "A", "local edit")
     edit(root / "C", "concurrent edit")
@@ -72,6 +77,7 @@ def create_lab(root, executable):
     (root / "moves" / "image.bin").unlink()
     (root / "moves" / "new.md").write_bytes(b"new\n")
     (root / "moves" / ".obsidian" / "app.json").write_bytes(b'{"lab":true}\n')
+    (root / "download" / "untouched.md").write_bytes(b"work in progress\n")
     # Preserve a foreign staged change, an unstaged edit and an ignored file.
     b = root / "B"
     (b / NOTE).write_bytes(b"staged\n")
@@ -83,15 +89,22 @@ def create_lab(root, executable):
 
 def snapshot(root):
     # Include refs, index, objects, config, hidden and ignored files.
+    def transfer_metadata(path):
+        # Only objects, the one remote-tracking ref and its reflog may change.
+        base = Path("download/.git")
+        ref = Path("refs/remotes/cloud") / BRANCH
+        return base / "objects" in path.parents or path in (base / ref, base / "logs" / ref)
+
     return {
         p.relative_to(root): hashlib.sha256(p.read_bytes()).digest()
-        for p in root.rglob("*") if p.is_file()
+        for p in root.rglob("*") if p.is_file() and not transfer_metadata(p.relative_to(root))
     }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--full", action="store_true", help="also run all app tests")
+    parser.add_argument("--github", action="store_true", help="also clone the public fork over HTTPS")
     args = parser.parse_args()
     tests = ["blood", "test", "src"]
     if not args.full:
@@ -105,7 +118,8 @@ def main():
         create_lab(root, git)
         before = snapshot(root)
         env = dict(os.environ, BV_SYNC_LAB=str(root), BV_SYNC_GIT=git,
-                   BV_SYNC_PYTHON=sys.executable, BLOOD_NO_VERDICT_CACHE="1")
+                   BV_SYNC_PYTHON=sys.executable, BLOOD_NO_VERDICT_CACHE="1",
+                   BV_SYNC_PUBLIC_TEST="yes" if args.github else "no")
         try:
             result = subprocess.run(
                 tests,
@@ -119,7 +133,9 @@ def main():
         finally:
             if snapshot(root) != before:
                 raise SystemExit("Probe changed the fixture!")
-        print(f"A +1/-0, B +0/-1, C +1/-1. All {len(before)} files unchanged.")
+        if args.github:
+            print("Anonymous GitHub clone and fetch passed on the public fork.")
+        print(f"A +1/-0, B +0/-1, C +1/-1. All {len(before)} protected files unchanged.")
 
 
 if __name__ == "__main__":
