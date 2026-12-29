@@ -57,3 +57,31 @@ test "sync lab compares three versions and records a reviewed merge without mark
         assert checked_text("$path/note.md")? == "reviewed\r\n"
     }
 }
+
+test "sync lab preserves a working edit and refuses stale or cancelled conflict choices" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "edits")
+        let _ = clone_from(git, path, fixture_remote(root), "notes/índice", true, stop)?
+        let state = device(path)
+        let policy = Policy { enabled: true }
+        let note = "Home & ideas.md"
+        std.sys.Fs.write("$path/$note", std.bytes.of_str("working edit"))?
+        let review = compare(git, state, policy, stop)?
+        assert review.dirty && review.paths[0].kind == .WorkingEdit
+        let point = preserve(git, state, policy, review, tmp.path(), stop)?
+        assert checked_text("${point.folder}/files/$note")? == "working edit"
+        assert checked_text("${point.folder}/remote/$note")?.contains("remote edit")
+        std.sys.Fs.write("$path/$note", std.bytes.of_str("another change"))?
+        assert (try { preserve(git, state, policy, review, tmp.path(), stop)? }) is .Err(.Changed)
+        source.cancel()
+        assert (try { checkpoint(git, state, policy, tmp.path(), stop)? }) is .Err(.Cancelled)
+        assert checked_text("$path/$note")? == "another change"
+    }
+}

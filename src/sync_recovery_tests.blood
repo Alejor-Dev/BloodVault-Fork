@@ -25,7 +25,8 @@ test "sync lab reopens a held buffer and restores selected binary and text copie
         editor.tabs[0].held = true
         std.sys.Fs.write("$path/extra.md", std.bytes.of_str("not committed"))?
         std.sys.Fs.write("$path/image.png", std.sys.Fs.read("$path/image.bin")?)?
-        let point = checkpoint(git, editor, policy, tmp.path(), stop)?
+        let point = protect_before_save(git, mut editor, policy, tmp.path(), stop)?
+        assert editor.jobs.is_empty()
         assert editor.tabs[0].dirty && editor.tabs[0].held
         assert fingerprint(path, name)? == fingerprint(point.folder, "files/$name")?
         assert checked_text("${point.folder}/drafts/$name")?.starts_with("unsaved\r\n")

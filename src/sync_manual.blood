@@ -52,6 +52,18 @@ pub fn request_save(mut state: vault.app.State, policy: Policy) fails { Problem 
     state.autosave()
 }
 
+/// Protect every dirty or held buffer before the editor attempts a save.
+/// A held tab keeps its draft and blocks sync until the editor resolves it.
+pub fn protect_before_save(git: str, mut state: vault.app.State, policy: Policy, parent: str, stop: std.tasks.CancelToken) -> Point needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    if !policy.enabled { fail .Disabled }
+    if !state.jobs.is_empty() { fail .Busy }
+    let saved = checkpoint(git, state, policy, parent, stop)?
+    if stop.is_cancelled() { fail .Cancelled }
+    for tab in state.tabs { if tab.held { return saved } }
+    state.autosave()
+    saved
+}
+
 priv fn ready(state: vault.app.State, policy: Policy) fails { Problem } {
     if !policy.enabled { fail .Disabled }
     if state.root.is_empty() || state.root.contains("\t") || state.root.contains("\n") || state.root.contains("\r") { fail .InvalidRoot }

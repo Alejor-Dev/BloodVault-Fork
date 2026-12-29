@@ -189,7 +189,10 @@ test "sync lab autosaves via BloodVault and records an approved move" {
         let policy = Policy { enabled: true, deletions: true }
         editor.tabs[0].buf.replace(0, 0, "New text\n")
         editor.tabs[0].touch()
-        request_save(mut editor, policy)?
+        let saved = protect_before_save(git, mut editor, policy, tmp.path(), stop)?
+        assert checked_text("${saved.folder}/drafts/Home & ideas.md")?.starts_with("New text\r\n")
+        assert !checked_text("${saved.folder}/files/Home & ideas.md")?.starts_with("New text")
+        assert editor.tabs[0].dirty
         assert vault.work.run(mut editor, 0)
         assert editor.dirty_tabs() == 0 && vault.disk.open(path, "Home & ideas.md")?.text.starts_with("New text\n")
         std.sys.Fs.make_dir_all("$path/Folder")?
