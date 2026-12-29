@@ -1,4 +1,4 @@
-# Git Sync v0.6
+# Git Sync v0.7
 
 The [native view](../src/sync_view.blood), command palette and shortcut
 feed the same [panel state](../src/sync_panel.blood). Each vault starts
@@ -20,6 +20,23 @@ It updates the index and replaces clean open buffers. Structural changes,
 images, uncertain writes and larger updates use the normal vault rescan.
 This work and settings writes still run on the window thread. A large
 rescan may delay rendering. Check status after external edits.
+
+## GitHub setup
+
+The [wizard](../src/sync_setup.blood) keeps account and branch listings,
+selection and destination in transient panel state. Closing drops them.
+Explicit setup actions can run before enrollment, including from the welcome
+screen. The [adapter](../src/sync_github.blood) uses Git for branch reads
+and optional GCM or GitHub CLI for account operations. The selected SHA is
+checked at review, before directory creation and against the cloned HEAD.
+Opening verifies the local checkout again. The normal vault loader handles
+the switch. Existing sync settings at a destination block reuse.
+
+[Import](../src/sync_import.blood) only copies reviewed Markdown into a
+new directory. [Device preferences](../src/sync_device.blood) live in BV7
+settings outside the vault. BV5 and BV6 load with the default subject.
+The worker rechecks the saved profile during scheduled runs. Commit subjects
+are passed as one argument and never parsed for synchronization decisions.
 
 ## Scheduled operations
 

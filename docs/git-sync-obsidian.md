@@ -23,6 +23,12 @@ directories, are outside the panel's synchronization policy. A tracked
 incoming change to a protected file can block the whole update. The
 panel leaves Git configuration and ignore rules to the repository owner.
 
+The GitHub wizard can clone tracked Obsidian settings after explicit
+permission. This does not enroll those files in sync. Repositories tracking
+`.obsidian/plugins` cannot be cloned through the wizard. Import copies
+Markdown only and preserves the original text, including relative links.
+Check paths and missing assets before moving to the new vault.
+
 The [lab](git-sync.md) checks synthetic CRLF text, frontmatter, wikilinks,
 tags, binary files and protected settings across independent clones. It
 does not run Obsidian, Obsidian Git, mobile clients or a simultaneous

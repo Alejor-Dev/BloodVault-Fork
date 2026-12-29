@@ -284,3 +284,58 @@ operations and the cost of creating recovery points.
 | 25000 | 136.368 | 137.971 | 10.778 | 11.168 | 151.188 | 152.256 |
 | 50000 | 270.512 | 288.512 | 22.638 | 23.272 | 297.918 | 298.867 |
 | 100000 | 591.797 | 582.255 | 47.247 | 45.250 | 589.754 | 590.697 |
+
+## v0.7 verification
+
+Linux x86-64, Blood 0.0.25, Clang 19 and Git 2.56.1. The original
+v0.6 checkout passed 194 tests before changes. Type checking and the
+native build succeeded. The v0.7 executable was 6,055,632 bytes, compared
+with 5,973,712 for v0.6 and 5,465,808 for the original application.
+
+| Run | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: |
+| Default suite | 176 | 0 | 24 |
+| Full offline lab | 200 | 0 | 0 |
+| Native lab with anonymous GitHub clone and fetch | 24 | 0 | 0 |
+
+Both lab runs preserved 786 protected files. New checks cover malformed
+listings, stale branch selection, private creation arguments and account
+changes with a POSIX CLI double, import collisions and changed source
+bytes, BV6 migration, device settings and the resulting Git subject.
+These suites overlap. The network run uses the public fork only.
+
+The native Xvfb smoke test displayed a 100-note window without Git on
+PATH in 105 ms in one run. From an open synthetic vault, the wizard
+listed two live branches, cloned `feature/github-sync` at `2069c27` and
+opened the copy in manual mode awaiting confirmation. The imported note
+matched the original byte for byte and remained untracked. HEAD stayed
+unchanged. A single observation from button release to detection of
+`src/main.blood` was 4.731 s under concurrent test load. This excludes
+final checkout verification and depends on network conditions. A separate
+Xvfb run selected the simulated CLI account, entered a new repository name,
+typed the full owner and name, and reached the successful creation screen.
+The isolated CLI double verified the request without contacting GitHub.
+
+### Local index and search
+
+Generated vaults, alternating original and v0.7 executables, one warm-up
+and eight measured runs per build and size. Values are medians. CPU time
+includes the whole benchmark process and peak RSS is reported in MiB.
+Index and search run without the GitHub wizard or a background transfer.
+
+| Notes | Index base ms | Index v0.7 ms | Search base ms | Search v0.7 ms | CPU base ms | CPU v0.7 ms | RSS base | RSS v0.7 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 1.254 | 1.228 | 0.010 | 0.010 | 5.227 | 4.805 | 11.875 | 11.875 |
+| 1000 | 5.984 | 4.891 | 0.199 | 0.215 | 19.386 | 16.929 | 11.875 | 12.270 |
+| 5000 | 22.645 | 23.592 | 1.494 | 1.489 | 76.091 | 79.861 | 34.395 | 35.697 |
+| 10000 | 48.402 | 49.589 | 3.829 | 3.905 | 169.484 | 172.320 | 63.512 | 64.730 |
+| 25000 | 137.062 | 139.265 | 11.713 | 11.590 | 434.729 | 451.679 | 151.213 | 152.533 |
+| 50000 | 274.020 | 290.920 | 24.155 | 24.356 | 897.617 | 902.011 | 297.867 | 299.139 |
+| 100000 | 687.026 | 670.013 | 48.525 | 47.699 | 2123.025 | 1974.150 | 589.816 | 590.889 |
+
+At 50,000 notes the median index time increased by about 17 ms. At
+100,000 it decreased by about 17 ms. These runs do not establish a
+consistent speed change. Dedicated idle and incremental sync latency,
+attachment cost, recovery storage and frame time under load were not
+remeasured. Live private authentication, real GitHub repository creation
+and app uploads, Obsidian, Windows and macOS remain unverified.

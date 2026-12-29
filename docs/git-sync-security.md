@@ -1,11 +1,12 @@
-# Git Sync v0.6 security boundaries
+# Git Sync v0.7 security boundaries
 
 ## Local storage
 
 Under the platform configuration directory, BloodVault uses
 `BloodVault/sync-<SHA-256 of the vault root>/settings` and a sibling
 `recovery` directory. Settings hold policy flags, pause state, the helper
-selection, automatic mode and triggers, a digest of the root, URL and refs, and a UTC timestamp.
+selection, automatic mode and triggers, a digest of the root, URL and
+refs, a UTC timestamp, the optional device name and commit template.
 They store no credential or note text. The binding detects a changed
 destination. It cannot defend against a writer with access to settings.
 Keep this directory private and outside synchronized or shared folders.
@@ -29,12 +30,30 @@ transports. Only the synthetic lab uses local file transport.
 | Anonymous | Public HTTPS access |
 | Manager or ManagerCore | Matching Git Credential Manager helper and existing sign-in |
 | Keychain or Libsecret | Matching Git credential helper and stored credentials |
+| Cli | GitHub CLI signed in separately with secure credential storage |
 | Ssh | Trusted OpenSSH configuration, known host key and non-interactive access |
 
 The caller selects one method. Git receives a fixed helper name or fixed
-SSH options with batch mode and strict host key checks. No interactive
-sign-in, OAuth, account database or token field is implemented. Manage
-sign-in and revocation through the selected system helper or SSH agent.
+SSH options with batch mode and strict host key checks. Routine transfers are
+non-interactive. Explicit browser sign-in runs GCM's GitHub login command.
+On Linux the integration requests Secret Service. Only use a trusted
+installation with a working secure credential store. GCM and GitHub CLI
+can be signed in to different accounts. Verify the active account in each.
+
+The wizard uses a preconfigured GitHub CLI for account lookup, repository
+listing and creation. The Git helper is a fixed command with no user text.
+BloodVault does not start CLI login, request a token, pass token environment
+variables or choose OAuth scopes. Check the helper's existing permissions
+and storage before use. The app cannot certify how an external tool stores
+its credentials. Enter a repository directly if listing is unnecessary.
+The personal creation request rechecks the account and validates the
+returned name and private visibility. Avoid switching accounts during setup.
+
+**Disconnect** clears the vault binding and disables automation. **Manage
+GitHub access** opens [GitHub applications](https://github.com/settings/applications)
+in the system browser. Revoke authorizations there and remove local
+credentials in the corresponding helper. Manage SSH keys separately.
+These external changes may affect other clients. BloodVault owns no tokens.
 Helpers, SSH, Git, PATH, proxy and CA settings must be trustworthy.
 Global and system Git configuration are disabled for these subprocesses.
 Custom helper commands, URL rewrites and custom SSH aliases are unsupported.
@@ -79,6 +98,17 @@ even with that opt-in. Rejection can occur after objects were downloaded.
 The checkout uses no force option. Failures can leave a partial new folder
 for inspection. The provider never removes it or reuses an existing folder.
 
+## Import limits
+
+Import requires separate canonical folders and an unused child directory.
+It rejects nested repositories encountered while scanning, links in the
+selected tree and path collisions. The scan is capped at 100,000 entries,
+128 eligible notes, 8 MiB per note and 64 MiB total. It checks the file
+list and digests again before creating the directory. Each file uses
+exclusive creation and is verified after writing. Keep both directories
+under your control and stop other writers during the operation. This is
+a local copy of plaintext data. An interrupted copy can leave partial files.
+
 ## Limits
 
 Git receives separate arguments, a replacement environment, disabled hooks
@@ -86,7 +116,9 @@ and no terminal input. Local commands discard stderr. Quiet transport
 commands classify bounded diagnostics in memory. Raw diagnostics are
 never returned to the caller. Treat reported paths and URLs as private.
 Command deadlines are five seconds locally and sixty seconds per transport
-command. Output limits are 256 bytes for version and branch validation,
+command. Account API calls allow 30 seconds and 32 KiB each. Browser
+login allows 180 seconds. Branch discovery caps output at 512 KiB and
+2,048 names. Output limits are 256 bytes for version and branch validation,
 16 KiB normally, 64 KiB for configuration and 4 MiB for status and trees.
 Cancellation or overflow requests process termination.
 

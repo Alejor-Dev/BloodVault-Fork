@@ -1,4 +1,4 @@
-# Conflicts and recovery in Git Sync v0.6
+# Conflicts and recovery in Git Sync v0.7
 
 The native **Backups** view lists verified points, offers single-file
 restoration and asks for confirmation before a supported index repair.

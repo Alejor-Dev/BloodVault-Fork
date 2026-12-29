@@ -1,14 +1,64 @@
-# Git Sync v0.6
+# Git Sync v0.7
 
-Git Sync is an experimental, opt-in feature for an existing Git checkout.
+Git Sync is an experimental, opt-in feature for GitHub checkouts.
 Use a disposable vault and a trusted local environment. With automatic sync off, opening
 a vault does not start Git or contact a server. Editing and search work without Git.
+
+## Set up GitHub
+
+Choose **Set up GitHub** on the welcome screen or from Git Sync. In an
+enabled vault open **GitHub** or use **Git Sync: Set up GitHub** in the
+command palette. This checks the installed Git version. Choose a workflow.
+
+- **Use this checkout** inspects the current vault locally. Continue with
+  the panel instructions below.
+- Enter `owner/repository` to avoid listing other repositories. Click the
+  method to cycle through anonymous HTTPS, credential helpers, GitHub CLI
+  or SSH. **Sign in with browser** delegates to a recent Git Credential
+  Manager (GCM) with browser support. It selects GCM for HTTPS.
+- **Browse with GitHub CLI** requires a separately signed-in `gh` using
+  secure credential storage. Check the login. Step through accessible
+  repositories and their reported visibility, 30 per page.
+- From that list, **New private repository** requests a personal repository
+  with an initial README. Review the owner and type the full name to confirm.
+  This writes to GitHub immediately. It does not publish notes. If the result
+  is uncertain, inspect GitHub before retrying.
+
+Click **List branches**, choose a branch, then enter a new absolute folder
+path or use **Choose parent**. Review the commit ID, method and destination.
+Check visibility on GitHub before **Confirm clone**. A private repository
+controls access but provides no end-to-end encryption. The clone checks the
+tree before checkout. Leave **.obsidian off** unless you have reviewed the
+tracked settings. Plugin directories are always blocked.
+
+To bring in an open, non-Git vault, save all tabs first. Select **Review
+local import** after cloning. Review every path before confirming. The
+wizard copies eligible UTF-8 Markdown into a new `Imported notes` directory,
+preserving relative paths and file bytes. It skips hidden files and
+attachments. Check links and ignored files afterward. Originals stay
+in place. The wizard does not merge histories, stage files or upload them.
+
+Choose **Open & configure** to enable local checks in the new vault.
+Review **Settings**, then **Confirm repository** and **Verify access**.
+This checks branch read access. Review the first **Sync now** manually.
+Automatic sync needs its own consent.
+
+## Device and commit preferences
+
+In an enabled vault select **GitHub → Device & commits**. Enter an optional
+nickname (48 bytes maximum), then edit the single-line commit subject
+(up to 160 bytes). For example, `BloodVault Sync - {device} - {date} - {time}`
+uses UTC. A device placeholder needs a nickname. The default message
+stays unchanged until edited. The nickname may become visible to everyone
+with access to history. Do not include secrets. These preferences affect
+manual and automatic note commits. They do not change Git author identity,
+merge subjects or the interpretation of other clients' messages.
 
 ## Open the native panel
 
 1. Open the root of a standalone repository with a checked-out branch and
    a configured upstream. Use a private repository for personal notes.
-   Verify its visibility on GitHub. BloodVault cannot verify visibility.
+   Verify its visibility on GitHub. A successful read alone cannot establish visibility.
 2. Click **Git Sync** in the status bar or find **Git Sync** in the command
    palette (Ctrl+P). **Enable Git Sync** runs local diagnostics. Check the
    Git version, URL, branch, tracking ref and authentication method.
@@ -43,8 +93,7 @@ Escape dismisses a review or requests cancellation during work. Check
 status afterward. **Pause** blocks operations until resumed. **Disconnect**
 clears the local approval. **Disable** clears the preferences. Both leave
 the repository, recovery files and external credentials intact. Verify the
-status of any external helper separately. The GitHub setup wizard,
-device management and browsing the full Git log remain future work.
+status of any external helper separately. Full Git log browsing remains future work.
 
 ## Automatic sync
 
@@ -87,7 +136,7 @@ Follow the [build instructions](../README.md#build) with Blood 0.0.25.
 The [Linux workflow](../.github/workflows/ports.yml) covers the native
 headers, Clang and wgpu. The lab also needs Python 3 (standard library)
 and a recent Git supporting `--no-lazy-fetch`. See the
-[verified toolchain and results](git-sync-benchmarks.md#v06-verification).
+[verified toolchain and results](git-sync-benchmarks.md#v07-verification).
 
 ```sh
 blood pkg fetch
@@ -98,7 +147,7 @@ python3 tools/sync_lab.py
 python3 tools/sync_lab.py --full
 ```
 
-The ordinary suite skips 22 integration tests. The first Python command
+The ordinary suite skips 24 integration tests. The first Python command
 runs just those tests. The second runs the complete suite with temporary
 repositories and the verdict cache disabled. The two-device test pushes
 only to a disposable bare repository on the local filesystem. Both work offline once the

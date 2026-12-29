@@ -1,4 +1,4 @@
-# Git Sync v0.6 diagnostics
+# Git Sync v0.7 diagnostics
 
 Open **Git Sync → Settings → Diagnostics** for a local check.
 If the status is Unchecked, run **Check status**. If preferences cannot
@@ -12,6 +12,9 @@ English Git diagnostics. A hidden private repository can look missing.
 
 | Problem | What to check |
 | --- | --- |
+| BrowserLogin | Check GCM browser support and the OS keychain. Use an already configured method if unavailable. |
+| MissingCli | Install GitHub CLI for account browsing or enter the repository directly. GCM login does not sign in the CLI. |
+| CheckCreation | Check your personal repositories on GitHub. A timeout can occur after creation. Verify private visibility before continuing. |
 | Unavailable | Check the absolute Git executable and trusted PATH entries. |
 | InvalidRoot, Subdirectory, Nested, UnsafePath | Select the canonical repository root. Check links, nested repositories and file names. |
 | UnsupportedConfig | Inspect the layout and local Git settings. Use an isolated standard clone for testing. Keep security controls enabled. |
