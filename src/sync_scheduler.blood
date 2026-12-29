@@ -56,6 +56,9 @@ pub fn Panel.automatic(g: Panel) -> bool {
 pub fn due(mut g: Panel, now: u64, focus: bool, ready: bool, closing: bool) -> bool {
     if !g.automatic() || g.timing.blocked { return false }
     if !g.timing.armed {
+        // The selection is still editable while the settings card is open.
+        // Arm from the final set of triggers when the user dismisses it.
+        if g.open { return false }
         g.timing.armed = true
         g.timing.requested = g.schedule.startup
         g.timing.periodic = now + g.schedule.minutes * 60000
@@ -158,7 +161,6 @@ priv fn configure(mut g: Panel, root: str, action: str) -> bool {
     if previous != g.schedule.mode {
         g.timing = Timing {}
     } else {
-        g.timing.armed = true
         g.timing.periodic = 0
     }
     true

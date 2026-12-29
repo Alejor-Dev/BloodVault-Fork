@@ -229,3 +229,16 @@ test "scheduler migrates manual settings safely and respects the vault operation
         }
     }
 }
+
+test "scheduler uses final startup selection when exiting the settings panel" {
+    let g = Panel { policy: Policy { enabled: true }, url: "https://github.com/example/notes.git" }
+    handle(mut g, "root", "connect")
+    handle(mut g, "root", "schedule")
+    handle(mut g, "root", "download")
+    assert !due(mut g, 10, false, true, false)
+    handle(mut g, "root", "startup")
+    handle(mut g, "root", "on-close")
+    handle(mut g, "root", "close")
+    assert !due(mut g, 100, false, true, false)
+    assert due(mut g, 101, false, true, true)
+}
