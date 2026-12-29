@@ -61,11 +61,13 @@ priv fn git_home(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
         }
     } else if g.screen == .Settings {
         let version = if g.version.is_empty() { "Unchecked" } else { g.version.clone() }
-        git_line(mut v, "mode", "$version   /   ${g.schedule.title()}   /   Markdown   /   Local recovery copies", th.soft)
+        git_line(mut v, "mode", "$version   /   ${g.schedule.title()}   /   ${g.policy.summary()}", th.soft)
         if !git_fits(mut v, g.url) || !git_fits(mut v, "${g.branch}    →    ${g.upstream}") { git_too_long(th, mut v) }
         v.row("preferences", git_row()) { mut v =>
             git_button(th, mut v, "auth", g.auth_name())
-            git_button(th, mut v, "attachments", if g.policy.attachments { "Attachments on" } else { "Attachments off" })
+            git_button(th, mut v, "attachments", if g.policy.attachments { "Pictures on" } else { "Pictures off" })
+            git_button(th, mut v, "media", if g.policy.media { "Media on" } else { "Media off" })
+            git_button(th, mut v, "obsidian", "Obsidian")
             git_button(th, mut v, "deletions", if g.policy.deletions { "Deletions on" } else { "Deletions off" })
         }
         v.row("actions", git_row()) { mut v =>
@@ -103,6 +105,25 @@ priv fn git_review(th: Look, g: vault.sync_git.Panel, mut v: ui.View<vault.app.M
         }
     }
     match g.screen {
+        .Scope => {
+            git_line(mut v, "title", "Obsidian compatibility    /    File policy", th.text, 16.0)
+            git_line(mut v, "now", "Current    /    ${g.policy.summary()}", th.soft)
+            if g.proposed != g.policy {
+                git_line(mut v, "after", "Proposed    /    ${g.proposed.summary()}", th.text)
+                git_line(mut v, "auto", "Applies to future changes. Confirming turns off automatic sync.", th.soft)
+            }
+            git_line(mut v, "rules", "Local .obsidian edits stay here. Remote settings changes stop sync.", th.soft)
+            git_line(mut v, "formats", "Media includes PDF, MP3, M4A, OGG, WAV, FLAC, WebM, MP4, MOV and MKV.", th.muted)
+            if i < count { git_line(mut v, "item", g.lines[i], th.text, 15.0) }
+            else { git_line(mut v, "empty", "No affected paths in the current comparison.", th.muted) }
+            v.row("review", git_row()) { mut v =>
+                git_button(th, mut v, "settings", "Back to settings")
+                if g.policy != g.proposed && i + 1 >= count {
+                    for line in g.lines { if !git_fits(mut v, line) { git_too_long(th, mut v); return } }
+                    git_button(th, mut v, "confirm-scope", "Confirm file policy", true)
+                }
+            }
+        }
         .Changes | .Resolution => {
             if i < g.lines.len() { git_line(mut v, "path", g.lines[i], th.text, 15.0) }
             let included = if g.plan is .Some(plan) { plan.files.len() } else { count }
@@ -228,7 +249,9 @@ priv fn git_schedule(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>
     git_line(mut v, "destination", destination, th.text)
     if g.screen == .Consent {
         git_line(mut v, "warning", "Automatically commit and publish eligible new and edited files?", th.text, 15.0)
-        let kinds = if g.policy.attachments { "Markdown and pictures" } else { "Markdown" }
+        let uploads = g.policy
+        uploads.deletions = false
+        let kinds = uploads.summary()
         git_line(mut v, "policy", "$kinds. No automatic deletions. Verify privacy on GitHub.", th.soft)
         git_input(th, mut v, "Type PUBLISH to authorize future uploads without individual reviews", g.input)
         v.row("confirm", git_row()) { mut v =>

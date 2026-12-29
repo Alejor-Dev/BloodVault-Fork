@@ -56,7 +56,7 @@ priv fn operate(mut g: Panel, mut state: vault.app.State, stop: std.tasks.Cancel
         return
     }
     if !g.policy.enabled || g.paused { fail .Disabled }
-    if g.request == "status" || g.request == "inspect" {
+    if g.request == "status" || g.request == "inspect" || g.request == "scope" {
         perform(mut g, mut state, stop)?
         return
     }
@@ -111,6 +111,10 @@ priv fn perform(mut g: Panel, mut state: vault.app.State, stop: std.tasks.Cancel
     }
     let report = status(git, root, stop)?
     describe_status(mut g, report, root)
+    if action == "scope" {
+        scope_review(mut g, git, root, report, stop)?
+        return
+    }
     if action == "inspect" || action == "status" || action == "repair" {
         if g.detail.is_empty() {
             g.detail = if g.url.is_empty() { "Local checks only. No supported GitHub URL on this branch." }
