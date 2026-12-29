@@ -32,7 +32,8 @@ priv fn backup(plan: Plan, parent: str, stop: std.tasks.CancelToken) -> str need
     let index = std.sys.Fs.read_regular_bounded_nofollow("${plan.root}/.git/index", IMAGE_LIMIT) catch { _ => fail .BackupFailed }
     if digest_of(index) != plan.index_digest { fail .Changed }
     store_verified("$folder/index.before", index)?
-    let manifest = "BloodVault v0.3\nutc_ns\t$now\nroot\t${plan.root}\nbranch\t${plan.tracking.branch}\nhead\t${plan.head}\nupstream\t${plan.target}\nindex_sha256\t${plan.index_digest}\n"
+    let action = if plan.action == .Commit { "commit" } else { "fast-forward" }
+    let manifest = "BloodVault v0.3\naction\t$action\nutc_ns\t$now\nroot\t${plan.root}\nbranch\t${plan.tracking.branch}\nhead\t${plan.head}\nupstream\t${plan.target}\nindex_sha256\t${plan.index_digest}\n"
     let total: u64 = 0
     for item in plan.files {
         if stop.is_cancelled() { fail .Cancelled }

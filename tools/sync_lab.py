@@ -64,6 +64,23 @@ def create_lab(root, executable):
         git(root / device, "fetch", "-q", "cloud")
     for name in ("incoming", "racing"):
         git(root / name, "fetch", "-q", "cloud")
+    # Separate upstreams exercise a settings update and a new tracked file
+    # that would collide with an ignored, private file on another device.
+    for case, filename in (("settings", ".obsidian/app.json"), ("collision", "Local.md")):
+        origin = root / (case + ".git")
+        writer = root / (case + "-writer")
+        target = root / case
+        git(root, "clone", "-q", "--bare", "--no-local", str(remote), str(origin))
+        git(root, "clone", "-q", "--no-local", "-o", "cloud", str(origin), str(target))
+        git(root, "clone", "-q", "--no-local", str(origin), str(writer))
+        if case == "collision":
+            (target / ".git/info/exclude").write_bytes(b"Local.md\n")
+            (target / filename).write_bytes(b"ignored private content\n")
+        (writer / filename).write_bytes(b"new remote content\n")
+        git(writer, "add", "--", filename)
+        git(writer, "commit", "-qm", "incoming " + case)
+        git(origin, "fetch", "-q", str(writer), f"refs/heads/{BRANCH}:refs/heads/{BRANCH}")
+        git(target, "fetch", "-q", "cloud")
     # Simulate a remote tip behind the last observed commit without a force update.
     git(root, "clone", "-q", "--no-local", "-o", "cloud", str(remote), "rewritten")
     edit(root / "rewritten", "previously observed tip")

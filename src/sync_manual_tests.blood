@@ -205,3 +205,23 @@ test "sync lab autosaves via BloodVault and records an approved move" {
         assert local(git, path, ["show", "HEAD^:Home & ideas.md"], stop)?.contains("remote edit")
     }
 }
+
+test "sync lab blocks remote settings and ignored file collisions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let policy = Policy { enabled: true, attachments: true, deletions: true }
+        for name in ["settings", "collision"] {
+            let remote = Endpoint { url: "$root/$name.git", protocol: "file", auth: .Anonymous }
+            let state = device("$root/$name")
+            let before = tip(git, state.root, "HEAD", stop)?
+            let result = try { preview_from(git, state, remote, policy, stop)? }
+            if name == "settings" { assert result is .Err(.Protected) }
+            else { assert result is .Err(.Conflict) }
+            assert tip(git, state.root, "HEAD", stop)? == before
+        }
+    }
+}

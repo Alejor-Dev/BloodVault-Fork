@@ -123,6 +123,7 @@ priv fn snapshot_plan(git: str, root: str, remote: Endpoint, policy: Policy, sto
             if !allowed(change.path, change.kind, policy) { fail .Protected }
             let digest = fingerprint(root, change.path)?
             if (change.kind == "A") != digest.is_empty() { fail .Conflict }
+            if files.len() >= 128 { fail .TooLarge }
             files.push(Entry { path: change.path.clone(), kind: change.kind.clone(), digest })
         }
         action = .FastForward
@@ -140,12 +141,12 @@ priv fn snapshot_plan(git: str, root: str, remote: Endpoint, policy: Policy, sto
             }
             let digest = fingerprint(root, change.path)?
             if (kind == "D") != digest.is_empty() { fail .Changed }
+            if files.len() >= 128 { fail .TooLarge }
             files.push(Entry { path: change.path.clone(), kind, digest })
         }
         if !files.is_empty() { action = .Commit }
         else if !excluded.is_empty() && !ahead { action = .Excluded }
     }
-    if files.len() > 128 { fail .TooLarge }
     Plan { root: root.clone(), url: remote.url.clone(), tracking: report.tracking.clone(),
         head, target, action, files, excluded, policy,
         index_digest: fingerprint(root, ".git/index")?, config_digest: fingerprint(root, ".git/config")? }
@@ -175,7 +176,7 @@ priv fn incoming(git: str, plan: Plan, stop: std.tasks.CancelToken) needs { std.
         if !row.starts_with("100644 blob ") { fail .Protected }
         let text = local(git, plan.root, ["cat-file", "-s", "${plan.target}:$name"], stop)?
         let size = std.num.parse_u64(text.trim().clone()) catch { _ => fail .InvalidOutput }
-        if size > IMAGE_LIMIT { fail .TooLarge }
+        if size > IMAGE_LIMIT || (vault.path.is_markdown(name) && size > vault.index.MAX_NOTE_BYTES) { fail .TooLarge }
         total += size
         if total > 134217728 { fail .TooLarge }
     }
