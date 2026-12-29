@@ -1,0 +1,167 @@
+/// Monotonic deadlines are per open vault. Only preferences survive a restart.
+namespace vault.sync_git
+
+@derive(Copy, Eq)
+pub enum Mode { Off, Download, TwoWay }
+
+@derive(Copy, Eq)
+pub struct Schedule {
+    pub mode: Mode = .Off
+    pub minutes: u64 = 5
+    pub idle: u64 = 30
+    pub startup: bool = true
+    pub on_close: bool = false
+    pub focus: bool = false
+}
+
+pub fn Schedule.title(c: Schedule) -> str {
+    match c.mode { .Off => "Manual", .Download => "Download", .TwoWay => "Two-way" }
+}
+
+priv fn encode_schedule(c: Schedule) -> str {
+    "${c.title()}|${c.minutes}|${c.idle}|${c.startup}|${c.on_close}|${c.focus}"
+}
+
+priv fn decode_schedule(text: str) -> Schedule {
+    let f = text.split("|")
+    if f.len() != 6 { return Schedule {} }
+    let mode: Mode = match f[0] { "Download" => .Download, "Two-way" => .TwoWay, _ => .Off }
+    let minutes = std.num.parse_u64(f[1]) catch { _ => return Schedule {} }
+    let idle = std.num.parse_u64(f[2]) catch { _ => return Schedule {} }
+    let intervals: Vec<u64> = [0, 1, 5, 10, 15, 30, 60]
+    let delays: Vec<u64> = [0, 10, 30, 60, 120, 300]
+    if !intervals.contains(minutes) || !delays.contains(idle) { return Schedule {} }
+    let c = Schedule { mode, minutes, idle, startup: f[3] == "true", on_close: f[4] == "true", focus: f[5] == "true" }
+    if encode_schedule(c) == text { c } else { Schedule {} }
+}
+
+pub struct Timing {
+    armed: bool = false
+    periodic: u64 = 0
+    quiet: u64 = 0
+    requested: bool = false
+    changed: bool = false
+    retry: u64 = 0
+    delay: u64 = 0
+    blocked: bool = false
+    focus_after: u64 = 0
+}
+
+pub fn Panel.automatic(g: Panel) -> bool {
+    g.policy.enabled && !g.paused && !g.pin.is_empty() && g.schedule.mode != .Off
+}
+
+/// Coalesce triggers and wait until the normal save queue is clear.
+/// No wall-clock comparisons, process polling or replay of missed intervals.
+pub fn due(mut g: Panel, now: u64, focus: bool, ready: bool, closing: bool) -> bool {
+    if !g.automatic() || g.timing.blocked { return false }
+    if !g.timing.armed {
+        // The selection is still editable while the settings card is open.
+        // Arm from the final set of triggers when the user dismisses it.
+        if g.open { return false }
+        g.timing.armed = true
+        g.timing.requested = g.schedule.startup
+        g.timing.periodic = now + g.schedule.minutes * 60000
+    }
+    if g.timing.periodic == 0 { g.timing.periodic = now + g.schedule.minutes * 60000 }
+    if g.timing.changed {
+        g.timing.changed = false
+        g.timing.quiet = now + std.num.max(3000, g.schedule.idle * 1000)
+        if g.schedule.idle != 0 { g.timing.requested = true }
+    }
+    if focus && g.schedule.focus && now >= g.timing.focus_after { g.timing.requested = true }
+    if !ready || g.open || g.busy || !g.request.is_empty() || now < g.timing.retry { return false }
+    if closing {
+        if !g.schedule.on_close { return false }
+    } else {
+        if now < g.timing.quiet { return false }
+        let interval = g.schedule.minutes > 0 && now >= g.timing.periodic
+        if !interval && !g.timing.requested && g.timing.retry == 0 { return false }
+    }
+    g.timing.requested = false
+    g.timing.retry = 0
+    g.timing.periodic = now + g.schedule.minutes * 60000
+    g.timing.focus_after = now + 10000
+    g.request = "auto"
+    true
+}
+
+pub fn complete(mut g: Panel, now: u64) {
+    g.timing.periodic = now + g.schedule.minutes * 60000
+    g.timing.focus_after = now + 10000
+    g.timing.retry = 0
+    if g.failure is .Some(why) {
+        match why {
+            .Offline | .TimedOut | .Busy => {
+                g.timing.delay = if g.timing.delay == 0 { 10000 } else { std.num.min(300000, g.timing.delay * 2) }
+                g.timing.retry = now + g.timing.delay
+                g.detail = "${g.detail} Retry in ${g.timing.delay / 1000}s."
+                return
+            }
+            .Cancelled => {}
+            _ => g.timing.blocked = true
+        }
+    }
+    g.timing.delay = 0
+}
+
+pub fn Panel.next_run(g: Panel) -> str {
+    if !g.automatic() { return "Manual" }
+    if g.timing.blocked { return "Review required" }
+    if g.timing.retry != 0 { return "Retry scheduled" }
+    if g.schedule.minutes == 0 { return "On event" }
+    "Every ${g.schedule.minutes} min"
+}
+
+
+priv fn configure(mut g: Panel, root: str, action: str) -> bool {
+    if action == "schedule" {
+        forget_preview(mut g)
+        g.screen = .Schedule
+        return true
+    }
+    if g.screen != .Schedule && g.screen != .Consent { return false }
+    let previous = g.schedule.mode
+    match action {
+        "manual-only" => g.schedule.mode = .Off
+        "download" => {
+            if !g.connected(root) { problem(mut g, .UnsupportedRemote); return true }
+            g.schedule.mode = .Download
+        }
+        "choose-upload" => {
+            if !g.connected(root) || g.auth == .Anonymous { problem(mut g, .AuthenticationRequired); return true }
+            g.input = ""
+            g.screen = .Consent
+            g.detail = ""
+            return true
+        }
+        "two-way" => {
+            if g.screen != .Consent || g.input != "PUBLISH" || !g.connected(root) || g.auth == .Anonymous {
+                problem(mut g, .NotApproved)
+                return true
+            }
+            g.schedule.mode = .TwoWay
+        }
+        "interval" => g.schedule.minutes = match g.schedule.minutes {
+            0 => 1, 1 => 5, 5 => 10, 10 => 15, 15 => 30, 30 => 60, _ => 0
+        }
+        "idle-delay" => g.schedule.idle = match g.schedule.idle {
+            0 => 10, 10 => 30, 30 => 60, 60 => 120, 120 => 300, _ => 0
+        }
+        "startup" => g.schedule.startup = !g.schedule.startup
+        "on-close" => g.schedule.on_close = !g.schedule.on_close
+        "on-focus" => g.schedule.focus = !g.schedule.focus
+        _ => return false
+    }
+    g.input = ""
+    g.screen = .Schedule
+    g.persist = true
+    g.issue = false
+    g.detail = "Preferences saved. Changes to the destination or file policy turn automation off."
+    if previous != g.schedule.mode {
+        g.timing = Timing {}
+    } else {
+        g.timing.periodic = 0
+    }
+    true
+}

@@ -1,0 +1,174 @@
+namespace vault.sync_git
+
+priv fn version_of(point: Point, role: str, name: str) -> CopyInfo fails { Problem } {
+    for item in point.files { if item.role == role && item.path == name { return item.clone() } }
+    fail .CorruptBackup
+}
+
+test "sync lab reopens a held buffer and restores selected binary and text copies without changing Git" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "draft")
+        let _ = clone_from(git, path, fixture_remote(root), "notes/índice", true, stop)?
+        let policy = Policy { enabled: true, attachments: true }
+        let editor = device(path)
+        let name = "Home & ideas.md"
+        editor.show(name, vault.disk.open(path, name)?, true, .None, false, .None)
+        editor.tabs[0].buf.replace(0, 0, "unsaved\n")
+        editor.tabs[0].touch()
+        editor.tabs[0].held = true
+        std.sys.Fs.write("$path/extra.md", std.bytes.of_str("not committed"))?
+        std.sys.Fs.write("$path/image.png", std.sys.Fs.read("$path/image.bin")?)?
+        let point = protect_before_save(git, mut editor, policy, tmp.path(), stop)?
+        assert editor.jobs.is_empty()
+        assert editor.tabs[0].dirty && editor.tabs[0].held
+        assert fingerprint(path, name)? == fingerprint(point.folder, "files/$name")?
+        assert checked_text("${point.folder}/drafts/$name")?.starts_with("unsaved\r\n")
+        let points = history(tmp.path(), path)?
+        assert points.len() == 1 && points[0] == point
+        let draft = version_of(points[0], "drafts", name)?
+        let image = version_of(points[0], "files", "image.png")?
+        assert version_of(points[0], "files", "extra.md")?.digest == fingerprint(path, "extra.md")?
+        assert (try { restore_preview(git, editor, policy, point.folder, [draft.clone()], stop)? }) is .Err(.Unsaved)
+        let reopened = device(path)
+        std.sys.Fs.write("$path/image.png", std.bytes.of_str("replaced"))?
+        let first = restore_preview(git, reopened, policy, point.folder, [draft.clone()], stop)?
+        std.sys.Fs.write("$path/$name", std.bytes.of_str("late\n"))?
+        assert (try { restore_confirmed(git, mut reopened, policy, first, tmp.path(), stop)? }) is .Err(.Changed)
+        let plan = restore_preview(git, reopened, policy, point.folder, [draft.clone(), image.clone()], stop)?
+        let undo = restore_confirmed(git, mut reopened, policy, plan, tmp.path(), stop)?
+        assert checked_text("$undo/files/$name")? == "late\n" && checked_text("$undo/files/image.png")? == "replaced"
+        assert fingerprint(path, name)? == draft.digest && fingerprint(path, "image.png")? == image.digest
+        assert tip(git, path, "HEAD", stop)? == point.head
+        assert history(tmp.path(), path)?.len() == 2
+        std.sys.Fs.write("${point.folder}/drafts/$name", std.bytes.of_str("corrupt"))?
+        assert (try { reopen(point.folder, path)? }) is .Err(.CorruptBackup)
+        let available = catalog(tmp.path(), path)?
+        assert available.valid.len() == 1 && available.unavailable.len() == 1
+        assert fingerprint(path, name)? == draft.digest
+    }
+}
+
+test "sync lab recovers each side of interrupted ref installation and refuses foreign locks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let remote = fixture_remote(root)
+        let policy = Policy { enabled: true }
+        for phase in ["before", "after", "foreign"] {
+            let path = std.path.join(tmp.path(), phase)
+            let _ = clone_from(git, path, remote, "notes/índice", true, stop)?
+            let _ = local(git, path, ["config", "--local", "user.name", "Lab"], stop)?
+            let _ = local(git, path, ["config", "--local", "user.email", "lab@example.invalid"], stop)?
+            let state = device(path)
+            std.sys.Fs.write("$path/New.md", std.bytes.of_str("keep this!\n"))?
+            let plan = preview_from(git, state, remote, policy, stop)?
+            let folder = backup(git, state, plan, tmp.path(), stop)?
+            let id = prepare_record(git, plan, remote, folder, stop)?
+            if phase == "after" {
+                let _ = local(git, path, ["update-ref", "--no-deref", plan.tracking.branch.clone(), id.clone(), plan.head.clone()], stop)?
+            }
+            // Simulate a fresh session with only the on-disk journal.
+            let restarted = device(path)
+            let points = history(tmp.path(), path)?
+            assert points.len() == 1 && !points[0].completed
+            if phase == "foreign" {
+                std.sys.Fs.write("$path/.git/index.lock", std.bytes.of_str("other writer"))?
+                assert (try { recover_confirmed(git, mut restarted, policy, folder, .ParkIndex, stop)? }) is .Err(.Busy)
+                assert checked_text("$path/.git/index.lock")? == "other writer"
+                continue
+            }
+            let expected = if phase == "after" { Recovery.InstallIndex } else { Recovery.ParkIndex }
+            assert interruption(git, path, folder, stop)? == expected
+            assert recover_confirmed(git, mut restarted, policy, folder, expected, stop)? == .Complete
+            assert interruption(git, path, folder, stop)? == .Complete
+            let report = status(git, path, stop)?
+            assert !report.staged && !report.conflicted
+            if phase == "after" {
+                assert report.changes.is_empty() && tip(git, path, "HEAD", stop)? == id
+            } else {
+                assert report.changes.len() == 1 && tip(git, path, "HEAD", stop)? == plan.head
+            }
+            assert checked_text("$path/New.md")? == "keep this!\n"
+        }
+    }
+}
+
+test "sync lab retention pins unresolved conflicts and archives older verified snapshots" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let active = std.path.join(tmp.path(), "active")
+        let archive = std.path.join(tmp.path(), "archive")
+        std.sys.Fs.create_dir(active)?
+        std.sys.Fs.create_dir(archive)?
+        let policy = Policy { enabled: true }
+        let state = device("$root/C")
+        let review = compare(git, state, policy, stop)?
+        let pending = preserve(git, state, policy, review, active, stop)?
+        let first = checkpoint(git, state, policy, active, stop)?
+        let _ = checkpoint(git, state, policy, active, stop)?
+        assert rotation_preview(active, state.root, Retention {})?.expired.is_empty()
+        let plan = rotation_preview(active, state.root, Retention { keep: 1 })?
+        assert plan.protected_count == 1 && plan.expired.len() == 1 && plan.expired[0].seal == first.seal
+        assert rotation_preview(active, state.root, Retention { bytes: 1 })?.expired.len() == 1
+        archive_confirmed(plan, archive)?
+        assert history(archive, state.root)?[0].seal == first.seal
+        assert history(active, state.root)?.len() == 2
+        assert interruption(git, state.root, pending.folder, stop)? == .Deferred
+        assert (try { archive_confirmed(plan, archive)? }) is .Err(.Changed)
+    }
+}
+
+test "sync lab resumes a partial batch and rejects an intervening third version" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "partial")
+        let _ = clone_from(git, path, fixture_remote(root), "notes/índice", true, stop)?
+        let policy = Policy { enabled: true }
+        let state = device(path)
+        std.sys.Fs.write("$path/A.md", std.bytes.of_str("one"))?
+        std.sys.Fs.write("$path/B.md", std.bytes.of_str("two"))?
+        let saved = checkpoint(git, state, policy, tmp.path(), stop)?
+        std.sys.Fs.write("$path/A.md", std.bytes.of_str("previous A"))?
+        std.sys.Fs.write("$path/B.md", std.bytes.of_str("previous B"))?
+        let copies: Vec<CopyInfo> = [version_of(saved, "files", "A.md")?, version_of(saved, "files", "B.md")?]
+        let plan = restore_preview(git, state, policy, saved.folder, copies, stop)?
+        let before = prepare_restore(git, state, plan, tmp.path(), stop)?
+        store_verified("$path/A.md", verified_bytes("${saved.folder}/files/A.md")?)?
+        let restarted = device(path)
+        assert interruption(git, path, before.folder, stop)? == .ReviewFiles
+        let pending = resume_preview(git, restarted, policy, before.folder, saved.folder, stop)?
+        assert pending.finished.len() == 1 && pending.remaining is .Some(rest) && rest.selected.len() == 1
+        std.sys.Fs.write("$path/B.md", std.bytes.of_str("third version"))?
+        assert (try { resume_confirmed(git, mut restarted, policy, pending, tmp.path(), stop)? }) is .Err(.Changed)
+        assert checked_text("$path/B.md")? == "third version"
+        std.sys.Fs.write("$path/B.md", std.bytes.of_str("previous B"))?
+        resume_confirmed(git, mut restarted, policy, pending, tmp.path(), stop)?
+        assert checked_text("$path/A.md")? == "one" && checked_text("$path/B.md")? == "two"
+        assert checked_text("${before.folder}/files/B.md")? == "previous B"
+        assert interruption(git, path, before.folder, stop)? == .Complete
+    }
+}

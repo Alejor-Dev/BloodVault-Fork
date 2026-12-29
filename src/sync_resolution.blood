@@ -1,0 +1,150 @@
+/// Each changed path needs an explicit choice, including each side of a
+/// rename. A deferred or cancelled review has no working-tree effects.
+namespace vault.sync_git
+
+@derive(Eq)
+pub enum Choice { Mine, Theirs, Both { other: str }, Manual { text: str }, Later, Cancel }
+
+@derive(Eq)
+pub struct Decision { pub path: str, pub choice: Choice }
+
+@derive(Eq)
+pub struct Resolution {
+    pub review: Review
+    pub changes: Vec<Entry>
+    decisions: Vec<Decision>
+    policy: Policy
+}
+
+priv fn describe_choice(mut changes: Vec<Entry>, name: str, old: str, next: str, policy: Policy) fails { Problem } {
+    if old == next { return }
+    let kind = if next.is_empty() { "D" } else if old.is_empty() { "A" } else { "M" }
+    if !allowed(name, kind, policy) { fail .Protected }
+    changes.push(Entry { path: name.clone(), kind, digest: next.clone() })
+}
+
+pub fn resolution_preview(git: str, state: vault.app.State, policy: Policy, review: Review, decisions: Vec<Decision>, stop: std.tasks.CancelToken) -> Resolution needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    ready(state, policy)?
+    if review.dirty || review.base == review.head || review.base == review.target { fail .Conflict }
+    if compare(git, state, policy, stop)? != review { fail .Changed }
+    if decisions.len() != review.paths.len() { fail .NotApproved }
+    let names: std.Set<str> = std.Set.new()
+    for row in review.paths { let _ = names.insert(std.text.lower(row.path)) }
+    let changes: Vec<Entry> = []
+    for i in 0..decisions.len() {
+        let row = review.paths[i].clone()
+        let path = row.path.clone()
+        if decisions[i].path != path { fail .NotApproved }
+        let next = match decisions[i].choice {
+            .Mine => row.ours.clone()
+            .Theirs => row.theirs.clone()
+            .Later => fail .NotApproved
+            .Cancel => fail .Cancelled
+            .Both(other) => {
+                if row.ours.is_empty() || row.theirs.is_empty() || !names.insert(std.text.lower(other)) ||
+                    vault.path.is_markdown(path) != vault.path.is_markdown(other) { fail .UnsafePath }
+                describe_choice(mut changes, other, "", row.theirs, policy)?
+                row.ours.clone()
+            }
+            .Manual(text) => {
+                if !vault.path.is_markdown(path) || text.len() > vault.index.MAX_NOTE_BYTES || text.contains("\u{0}") { fail .Protected }
+                "manual-${std.enc.hex_32(std.crypto.sha256(text))}"
+            }
+        }
+        describe_choice(mut changes, path, row.ours, next, policy)?
+    }
+    for change in changes {
+        if change.kind == "D" && state.tab_of(change.path).is_some() { fail .Conflict }
+        if change.kind == "A" {
+            if !fingerprint(review.root, change.path)?.is_empty() { fail .DestinationExists }
+            let result = try { local(git, review.root, ["check-ignore", "--quiet", "--no-index", "--", change.path.clone()], stop)? }
+            match result {
+                .Err(Problem.Rejected { code: 1 }) => {}
+                .Err(why) => fail why
+                .Ok(_) => fail .Protected
+            }
+        }
+    }
+    check_transition(changes)?
+    check_attributes(git, review.root, changes, stop)?
+    Resolution { review: review.clone(), changes, decisions: decisions.clone(), policy }
+}
+
+priv fn resolution_tree(git: str, plan: Resolution, folder: str, stop: std.tasks.CancelToken) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let root = plan.review.root.clone()
+    let index = "$folder/merge.index"
+    let _ = local(git, root, ["read-tree", plan.review.head.clone()], stop, OUTPUT_LIMIT, true, index)?
+    let empty = "$folder/empty"
+    std.sys.Fs.create_dir_mode(empty, 448u32) catch { _ => fail .BackupFailed }
+    for i in 0..plan.changes.len() {
+        let item = plan.changes[i].clone()
+        let name = item.path.clone()
+        if item.kind == "D" {
+            // Remove only from the disposable candidate using an empty work tree.
+            let _ = local(git, root, ["--work-tree=$empty", "update-index", "--remove", "--", name.clone()], stop, OUTPUT_LIMIT, true, index)?
+            continue
+        }
+        let id = item.digest.clone()
+        if id.starts_with("manual-") {
+            for decision in plan.decisions {
+                if decision.path == name && decision.choice is .Manual(text) {
+                    let temp = "$folder/merge-$i"
+                    store_text(temp, text)?
+                    id = object_id(local(git, root, ["hash-object", "-w", "--path=$name", "--", temp.clone()], stop)?)?
+                }
+            }
+        }
+        let blob_id = object_id(id)?
+        let _ = local(git, root, ["update-index", "--add", "--cacheinfo", "100644,$blob_id,$name"], stop, OUTPUT_LIMIT, true, index)?
+    }
+    let tree = object_id(local(git, root, ["write-tree"], stop, OUTPUT_LIMIT, true, index)?)?
+    let _ = tree_ids(git, root, tree, stop)?
+    let diff = differences(git, root, plan.review.head, tree, stop)?
+    if diff.len() != plan.changes.len() { fail .Changed }
+    for item in plan.changes {
+        let found = false
+        for change in diff { if change.path == item.path && change.kind == item.kind { found = true } }
+        if !found { fail .Changed }
+        if item.kind != "D" {
+            let id = tip(git, root, "$tree:${item.path}", stop)?
+            if !item.digest.starts_with("manual-") && id != item.digest { fail .Changed }
+            let data = blob(git, root, id, stop)?
+            if !vault.path.is_markdown(item.path) { check_binary_checkout(git, root, tree, item.path, stop)? }
+            if vault.path.is_markdown(item.path) && data.len() > vault.index.MAX_NOTE_BYTES { fail .TooLarge }
+        }
+    }
+    tree
+}
+
+/// Record a two-parent resolution only after the caller has shown all
+/// additions, replacements and removals. Both original tips remain reachable.
+pub fn resolve_confirmed(git: str, mut state: vault.app.State, policy: Policy, plan: Resolution, parent: str, stop: std.tasks.CancelToken) -> Point needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    ready(state, policy)?
+    let root = state.root.clone()
+    let review = plan.review.clone()
+    if review.root != root || plan.policy != policy { fail .Changed }
+    let _ = preflight(git, root, stop)?
+    let fd = std.sys.Fs.open("$root/.git/config", .ReadNonBlockNoFollow) catch { _ => fail .InvalidRoot }
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { _ => fail .Busy }
+    if resolution_preview(git, state, policy, review, plan.decisions, stop)? != plan { fail .Changed }
+    require_identity(git, root, stop)?
+    let point = preserve(git, state, policy, review, parent, stop)?
+    let tree = resolution_tree(git, plan, point.folder, stop)?
+    let next = object_id(local(git, root, ["-c", "user.useConfigOnly=true", "commit-tree", tree.clone(),
+        "-p", review.head.clone(), "-p", review.target.clone(), "-m", "BloodVault: resolve reviewed vault conflicts"], stop)?)?
+    if tip(git, root, "$next^1", stop)? != review.head || tip(git, root, "$next^2", stop)? != review.target ||
+        tip(git, root, "$next^{tree}", stop)? != tree { fail .Changed }
+    if resolution_preview(git, state, policy, review, plan.decisions, stop)? != plan { fail .Changed }
+    journal(point.folder, "intent", next)?
+    let _ = local(git, root, ["merge", "--quiet", "--ff-only", "--no-autostash", "--no-overwrite-ignore",
+        "--no-edit", "--no-stat", next.clone()], stop) catch { _ => fail .RecoveryRequired }
+    let report = status(git, root, stop)?
+    if !report.changes.is_empty() || report.tracking.behind != 0 || report.tracking.branch != review.branch ||
+        tip(git, root, "HEAD", stop)? != next { fail .RecoveryRequired }
+    finish_point(point.folder, "resolved\t$next\n")?
+    point.completed = true
+    state.drop_pictures()
+    state.jobs.push(.Refresh)
+    point
+}

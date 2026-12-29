@@ -1,0 +1,282 @@
+/// Manual sync is a two-step operation. Preview never changes notes.
+/// A caller must display the paths and confirm that exact preview.
+namespace vault.sync_git
+
+@derive(Copy, Eq, Show)
+pub struct Policy {
+    pub enabled: bool = false
+    pub attachments: bool = false
+    pub media: bool = false
+    pub deletions: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Action { Current, Commit, FastForward, Ahead, Excluded }
+
+@derive(Eq)
+pub struct Entry {
+    pub path: str
+    pub kind: str
+    pub digest: str
+}
+
+@derive(Eq)
+pub struct Plan {
+    pub root: str
+    pub url: str
+    pub tracking: Tracking
+    pub head: str
+    pub target: str
+    pub action: Action
+    pub files: Vec<Entry>
+    pub excluded: Vec<str>
+    policy: Policy
+    index_digest: str
+    config_digest: str
+}
+
+pub struct Receipt {
+    pub action: Action
+    pub head: str
+    pub tracking: Tracking
+    pub backup: str
+    pub finished_ns: i64
+    approved: Plan
+}
+
+/// Let the normal job loop finish saving before a preview. A held tab
+/// requires user intervention. Never force a save or discard a buffer.
+pub fn request_save(mut state: vault.app.State, policy: Policy) fails { Problem } {
+    if !policy.enabled { fail .Disabled }
+    for tab in state.tabs { if tab.held { fail .Unsaved } }
+    if !state.jobs.is_empty() { fail .Busy }
+    state.autosave()
+}
+
+/// Protect every dirty or held buffer before the editor attempts a save.
+/// A held tab keeps its draft and blocks sync until the editor resolves it.
+pub fn protect_before_save(git: str, mut state: vault.app.State, policy: Policy, parent: str, stop: std.tasks.CancelToken) -> Point needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    if !policy.enabled { fail .Disabled }
+    if !state.jobs.is_empty() { fail .Busy }
+    let saved = checkpoint(git, state, policy, parent, stop)?
+    if stop.is_cancelled() { fail .Cancelled }
+    for tab in state.tabs { if tab.held { return saved } }
+    state.autosave()
+    saved
+}
+
+priv fn ready(state: vault.app.State, policy: Policy) fails { Problem } {
+    if !policy.enabled { fail .Disabled }
+    if state.root.is_empty() || state.root.contains("\t") || state.root.contains("\n") || state.root.contains("\r") { fail .InvalidRoot }
+    if state.dirty_tabs() != 0 { fail .Unsaved }
+    for tab in state.tabs { if tab.held { fail .Unsaved } }
+    if !state.jobs.is_empty() { fail .Busy }
+}
+
+priv fn allowed(path: str, kind: str, policy: Policy) -> bool {
+    if !policy.enabled || (kind == "D" && !policy.deletions) { return false }
+    if kind != "A" && kind != "D" && kind != "M" { return false }
+    if vault.path.clean(path) is .Some(same) && same == path {} else { return false }
+    for part in std.text.lower(path).split("/") {
+        if vault.path.is_ignored_dir(part) || part == "plugins" || part == "cache" ||
+            part == "tmp" || part == "temp" || part == "credentials" || part == "secrets" { return false }
+    }
+    vault.path.is_markdown(path) || (policy.attachments && vault.path.is_picture(path)) || (policy.media && media_path(path))
+}
+
+priv fn check_index(git: str, root: str, stop: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let lines = local(git, root, ["ls-files", "-v", "-z"], stop, LIST_LIMIT)?
+    for row in lines.split("\u{0}") {
+        // Skip-worktree, assume-unchanged or unmerged index entries hide edits.
+        if !row.is_empty() && !row.starts_with("H ") { fail .UnsupportedConfig }
+    }
+}
+
+priv fn differences(git: str, root: str, from: str, to: str, stop: std.tasks.CancelToken) -> Vec<Entry> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let data = local(git, root, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+        "--name-status", "-z", from.clone(), to.clone(), "--"], stop, LIST_LIMIT)?
+    let parts = data.split("\u{0}")
+    let out: Vec<Entry> = []
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        if i + 2 >= parts.len() { fail .InvalidOutput }
+        out.push(Entry { kind: parts[i].clone(), path: parts[i + 1].clone(), digest: "" })
+        i += 2
+    }
+    out
+}
+
+priv fn snapshot_plan(git: str, root: str, remote: Endpoint, policy: Policy, stop: std.tasks.CancelToken) -> Plan needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    if !policy.enabled { fail .Disabled }
+    let config = preflight(git, root, stop)?
+    let report = describe(git, root, config, stop)?
+    if report.conflicted { fail .Conflict }
+    if report.staged { fail .Staged }
+    if setting(config, "remote.${report.remote}.url")? != remote.url { fail .UnsupportedRemote }
+    check_index(git, root, stop)?
+    let head = tip(git, root, "HEAD", stop)?
+    let target = tip(git, root, report.tracking.upstream, stop)?
+    let behind = report.tracking.behind > 0
+    let ahead = report.tracking.ahead > 0
+    if ahead && behind {
+        let _ = local(git, root, ["merge-base", head.clone(), target.clone()], stop) catch {
+            Problem.Rejected { code: 1 } => fail .Unrelated
+            why => fail why
+        }
+        fail .Diverged
+    }
+    let files: Vec<Entry> = []
+    let excluded: Vec<str> = []
+    let action = if ahead { Action.Ahead } else { Action.Current }
+    if behind {
+        // Obsidian writes workspace state even while no note is edited.
+        // Only tolerate it if no incoming change touches the same namespace.
+        for change in report.changes {
+            if !obsidian_path(change.path) { fail .Conflict }
+            excluded.push(change.path.clone())
+        }
+        let tree = local(git, root, ["ls-tree", "-rz", "--full-tree", target.clone()], stop, LIST_LIMIT)?
+        check_tree(tree, true, true)?
+        for change in differences(git, root, head, target, stop)? {
+            if obsidian_path(change.path) { fail .ObsidianChange }
+            if !allowed(change.path, change.kind, policy) { fail .Protected }
+            let digest = fingerprint(root, change.path)?
+            if (change.kind == "A") != digest.is_empty() { fail .Conflict }
+            if files.len() >= 128 { fail .TooLarge }
+            files.push(Entry { path: change.path.clone(), kind: change.kind.clone(), digest })
+        }
+        action = .FastForward
+    } else {
+        for change in report.changes {
+            let kind = match change.xy {
+                "??" => "A"
+                " M" => "M"
+                " D" => "D"
+                _ => fail .Protected
+            }
+            if !allowed(change.path, kind, policy) {
+                excluded.push(change.path.clone())
+                continue
+            }
+            let digest = fingerprint(root, change.path)?
+            if (kind == "D") != digest.is_empty() { fail .Changed }
+            if files.len() >= 128 { fail .TooLarge }
+            files.push(Entry { path: change.path.clone(), kind, digest })
+        }
+        if !files.is_empty() { action = .Commit }
+        else if !excluded.is_empty() && !ahead { action = .Excluded }
+    }
+    check_transition(files)?
+    check_attributes(git, root, files, stop)?
+    if behind { check_attributes(git, root, files, stop, target)? }
+    Plan { root: root.clone(), url: remote.url.clone(), tracking: report.tracking.clone(),
+        head, target, action, files, excluded, policy,
+        index_digest: fingerprint(root, ".git/index")?, config_digest: fingerprint(root, ".git/config")? }
+}
+
+priv fn preview_from(git: str, state: vault.app.State, remote: Endpoint, policy: Policy, stop: std.tasks.CancelToken) -> Plan needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    ready(state, policy)?
+    let _ = fetch_from(git, state.root, remote, stop)?
+    snapshot_plan(git, state.root, remote, policy, stop)?
+}
+
+pub fn preview(git: str, state: vault.app.State, url: str, auth: Auth, policy: Policy, stop: std.tasks.CancelToken) -> Plan needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    ready(state, policy)?
+    preview_from(git, state, github(url, auth)?, policy, stop)?
+}
+
+priv fn incoming(git: str, plan: Plan, stop: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let total: u64 = 0
+    for item in plan.files {
+        let name = item.path.clone()
+        if item.kind != "A" {
+            let work = object_id(local(git, plan.root, ["hash-object", "--", name.clone()], stop)?)?
+            if work != tip(git, plan.root, "${plan.head}:$name", stop)? { fail .Changed }
+        }
+        if item.kind == "D" { continue }
+        let row = local(git, plan.root, ["ls-tree", "-z", plan.target.clone(), "--", name.clone()], stop)?
+        if !row.starts_with("100644 blob ") { fail .Protected }
+        let text = local(git, plan.root, ["cat-file", "-s", "${plan.target}:$name"], stop)?
+        let size = std.num.parse_u64(text.trim().clone()) catch { _ => fail .InvalidOutput }
+        if size > IMAGE_LIMIT || (vault.path.is_markdown(name) && size > vault.index.MAX_NOTE_BYTES) { fail .TooLarge }
+        total += size
+        if total > 134217728 { fail .TooLarge }
+        if !vault.path.is_markdown(name) { check_binary_checkout(git, plan.root, plan.target, name, stop)? }
+    }
+}
+
+priv fn verify_result(git: str, plan: Plan, expected: str, stop: std.tasks.CancelToken) -> Tracking needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let report = status(git, plan.root, stop)?
+    if report.staged || report.conflicted || report.tracking.branch != plan.tracking.branch ||
+        report.tracking.upstream != plan.tracking.upstream || tip(git, plan.root, "HEAD", stop)? != expected ||
+        tip(git, plan.root, report.tracking.upstream, stop)? != plan.target { fail .Changed }
+    if report.changes.len() != plan.excluded.len() { fail .Changed }
+    for i in 0..plan.excluded.len() {
+        if report.changes[i].path != plan.excluded[i] { fail .Changed }
+    }
+    if plan.action == .FastForward && (report.tracking.ahead != 0 || report.tracking.behind != 0) { fail .Changed }
+    if plan.action == .Commit && (report.tracking.ahead != plan.tracking.ahead + 1 || report.tracking.behind != 0) { fail .Changed }
+    report.tracking.clone()
+}
+
+priv fn apply_from(git: str, state: vault.app.State, remote: Endpoint, policy: Policy, plan: Plan, parent: str, stop: std.tasks.CancelToken, local_only: bool = false, profile: Profile = Profile {}) -> Receipt needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    ready(state, policy)?
+    if plan.root != state.root || plan.url != remote.url || policy != plan.policy { fail .Changed }
+    let root = state.root.clone()
+    let _ = preflight(git, root, stop)?
+    let fd = std.sys.Fs.open("$root/.git/config", .ReadNonBlockNoFollow) catch { _ => fail .InvalidRoot }
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { _ => fail .Busy }
+    if local_only {
+        if plan.action != .Commit { fail .NotApproved }
+    } else {
+        let _ = fetch_locked(git, root, remote, stop)?
+    }
+    if snapshot_plan(git, root, remote, policy, stop)? != plan { fail .Changed }
+    let folder = ""
+    let expected = plan.head.clone()
+    if plan.action == .Commit || plan.action == .FastForward {
+        if plan.action == .Commit { require_identity(git, root, stop)? }
+        else {
+            for item in plan.files {
+                if item.kind == "D" && state.tab_of(item.path).is_some() { fail .Conflict }
+            }
+            incoming(git, plan, stop)?
+        }
+        folder = backup(git, state, plan, parent, stop)?
+        if snapshot_plan(git, root, remote, policy, stop)? != plan { fail .Changed }
+        if plan.action == .Commit {
+            expected = record(git, plan, remote, folder, stop, profile)?
+        } else {
+            journal(folder, "intent", plan.target)?
+            // Never merge divergent histories. This exact object was reviewed.
+            let _ = local(git, root, ["merge", "--quiet", "--ff-only", "--no-autostash",
+                "--no-overwrite-ignore", "--no-edit", "--no-stat", plan.target.clone()], stop) catch { _ => fail .RecoveryRequired }
+            expected = plan.target.clone()
+        }
+    }
+    let tracking = verify_result(git, plan, expected, stop)?
+    let now = std.sys.Clock.wall().ns
+    if !folder.is_empty() {
+        let result = "utc_ns\t$now\nhead\t$expected\nahead\t${tracking.ahead}\nbehind\t${tracking.behind}\n"
+        finish_point(folder, result) catch { _ => fail .RecoveryRequired }
+    }
+    Receipt { action: plan.action, head: expected, tracking, backup: folder, finished_ns: now, approved: plan.clone() }
+}
+
+priv fn refresh_after(mut state: vault.app.State, receipt: Receipt) {
+    if receipt.action != .FastForward { return }
+    for item in receipt.approved.files {
+        if vault.path.is_picture(item.path) { state.drop_pictures(); break }
+    }
+    state.jobs.push(.Refresh)
+}
+
+/// Apply only after showing the plan and obtaining explicit approval.
+/// Keep editor writes suspended until completion, then reload affected paths.
+pub fn apply_confirmed(git: str, mut state: vault.app.State, auth: Auth, policy: Policy, plan: Plan, backup_parent: str, stop: std.tasks.CancelToken) -> Receipt needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    ready(state, policy)?
+    let done = apply_from(git, state, github(plan.url, auth)?, policy, plan, backup_parent, stop)?
+    refresh_after(mut state, done)
+    done
+}

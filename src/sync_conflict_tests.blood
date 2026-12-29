@@ -1,0 +1,87 @@
+namespace vault.sync_git
+
+test "sync lab compares three versions and records a reviewed merge without markers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "$root/resolve"
+        let state = device(path)
+        let policy = Policy { enabled: true, attachments: true, deletions: true }
+        let review = compare(git, state, policy, stop)?
+        assert !review.dirty && review.base != review.head && review.base != review.target
+        let choices: Vec<Decision> = []
+        let kinds: Vec<Collision> = []
+        for item in review.paths {
+            let choice = match item.path {
+                "note.md" => { assert item.kind == .EditEdit; Choice.Manual("reviewed\r\n") }
+                "delete.md" => { assert item.kind == .DeleteEdit; Choice.Theirs }
+                "new.md" => { assert item.kind == .AddedTwice; Choice.Theirs }
+                "picture.png" => { assert item.kind == .Binary; Choice.Both("remote.png") }
+                "move.md" => { assert item.kind == .RenameEdit; Choice.Mine }
+                "split.md" => { assert item.kind == .RenameRename; Choice.Mine }
+                "Path.md" | "path.md" => { assert item.kind == .CaseCollision; Choice.Mine }
+                "theirs.md" => Choice.Theirs
+                _ => Choice.Mine
+            }
+            choices.push(Decision { path: item.path.clone(), choice })
+            kinds.push(item.kind)
+        }
+        assert kinds.len() == 11
+        let saved = preserve(git, state, policy, review, tmp.path(), stop)?
+        let reopened = reopen(saved.folder, path)?
+        assert !reopened.completed
+        assert checked_text("${saved.folder}/base/note.md")? == "base"
+        assert checked_text("${saved.folder}/local/note.md")? == "mine-note.md"
+        assert checked_text("${saved.folder}/remote/note.md")? == "theirs-note.md"
+        assert version_of(saved, "remote", "delete.md")?.digest.is_empty()
+        let later = choices.clone()
+        later[0].choice = .Later
+        assert (try { resolution_preview(git, state, policy, review, later, stop)? }) is .Err(.NotApproved)
+        later[0].choice = .Cancel
+        assert (try { resolution_preview(git, state, policy, review, later, stop)? }) is .Err(.Cancelled)
+        assert tip(git, path, "HEAD", stop)? == review.head
+        let plan = resolution_preview(git, state, policy, review, choices, stop)?
+        assert plan.changes.len() == 5
+        let done = resolve_confirmed(git, mut state, policy, plan, tmp.path(), stop)?
+        assert done.completed && reopen(done.folder, path)?.completed
+        assert status(git, path, stop)?.changes.is_empty()
+        assert tip(git, path, "HEAD^1", stop)? == review.head
+        assert tip(git, path, "HEAD^2", stop)? == review.target
+        assert fingerprint(path, "picture.png")? == version_of(done, "local", "picture.png")?.digest
+        assert fingerprint(path, "remote.png")? == version_of(done, "remote", "picture.png")?.digest
+        assert checked_text("$path/note.md")? == "reviewed\r\n"
+    }
+}
+
+test "sync lab preserves a working edit and refuses stale or cancelled conflict choices" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "edits")
+        let _ = clone_from(git, path, fixture_remote(root), "notes/índice", true, stop)?
+        let state = device(path)
+        let policy = Policy { enabled: true }
+        let note = "Home & ideas.md"
+        std.sys.Fs.write("$path/$note", std.bytes.of_str("working edit"))?
+        let review = compare(git, state, policy, stop)?
+        assert review.dirty && review.paths[0].kind == .WorkingEdit
+        let point = preserve(git, state, policy, review, tmp.path(), stop)?
+        assert checked_text("${point.folder}/files/$note")? == "working edit"
+        assert checked_text("${point.folder}/remote/$note")?.contains("remote edit")
+        std.sys.Fs.write("$path/$note", std.bytes.of_str("another change"))?
+        assert (try { preserve(git, state, policy, review, tmp.path(), stop)? }) is .Err(.Changed)
+        source.cancel()
+        assert (try { checkpoint(git, state, policy, tmp.path(), stop)? }) is .Err(.Cancelled)
+        assert checked_text("$path/$note")? == "another change"
+    }
+}

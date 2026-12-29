@@ -122,7 +122,7 @@ pub fn decode(data: [u8]) -> Doc {
     Doc { text: move text, crlf, bom, read_only, stamp }
 }
 
-priv fn encode(d: Doc) -> std.bytes.Bytes {
+pub fn encode(d: Doc) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(d.text.len() + 3)
     if d.bom { out.push_bytes([0xEF, 0xBB, 0xBF]) }
     if d.crlf { out.push_str(d.text.replace("\n", "\r\n")) } else { out.push_str(d.text) }

@@ -1,0 +1,274 @@
+/// Explicit operations for a caller that has confirmed the repository and
+/// branch. Scheduled transfers require prior enrollment for that vault.
+namespace vault.sync_git
+
+@derive(Copy, Eq, Show)
+pub enum Auth { Anonymous, Manager, ManagerCore, Keychain, Libsecret, Ssh, Cli }
+
+/// Only the lab constructs a file endpoint. Public operations require GitHub.
+priv struct Endpoint { url: str, protocol: str, auth: Auth }
+
+priv fn slug(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.starts_with("-") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { continue }
+        if b != '-' && b != '_' && b != '.' { return false }
+    }
+    true
+}
+
+priv fn github(url: str, auth: Auth) -> Endpoint fails { Problem } {
+    let ssh = auth == .Ssh
+    let prefix = if !ssh { "https://github.com/" } else if url.starts_with("git@github.com:") { "git@github.com:" } else { "ssh://git@github.com/" }
+    if url.len() > 512 || !url.starts_with(prefix) { fail .UnsupportedRemote }
+    let rest = url[prefix.len()..].clone()
+    let parts = rest.split("/")
+    if sensitive(rest) || parts.len() != 2 || !slug(parts[0]) || !slug(parts[1]) || parts[1] == ".git" { fail .UnsupportedRemote }
+    Endpoint { url: url.clone(), protocol: if ssh { "ssh" } else { "https" }, auth }
+}
+
+priv fn transport_vars() -> Vec<str> {
+    ["SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "GIT_SSL_CAINFO"]
+}
+
+priv fn helper_vars() -> Vec<str> {
+    ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "SSH_AUTH_SOCK"]
+}
+
+/// Read the process environment on the window thread. The worker also
+/// needs the platform config directory for settings and recovery points.
+pub fn worker_env() -> std.sys.EnvMap needs { std.sys.Env } {
+    let keys = transport_vars()
+    for name in helper_vars() { keys.push(name.clone()) }
+    keys.push("PATH")
+    keys.push("XDG_CONFIG_HOME")
+    for name in ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"] { keys.push(name.clone()) }
+    let pairs: Vec<(str, str)> = []
+    for name in keys {
+        if std.sys.Env.var_non_empty(name) is .Some(value) { pairs.push((name.clone(), value.clone())) }
+    }
+    std.sys.EnvMap.from(pairs) catch { _ => std.sys.EnvMap.empty() }
+}
+
+priv fn transport(git: str, root: str, remote: Endpoint, args: Vec<str>, stop: std.tasks.CancelToken, repo: bool, limit: u64 = OUTPUT_LIMIT) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    if !std.path.is_abs(git) { fail .Unavailable }
+    let cmd = command(git, root, repo)
+    let env: Vec<str> = [
+        "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=", "GIT_TERMINAL_PROMPT=0",
+        "GCM_INTERACTIVE=never", "LC_ALL=C", "GIT_ALLOW_PROTOCOL=${remote.protocol}",
+        "GIT_CEILING_DIRECTORIES=$root"
+    ]
+    // Do not inherit GIT_DIR, askpass commands, configuration or trace output.
+    let delim = if std.os.windows() { ";" } else { ":" }
+    let paths: Vec<str> = []
+    let path = std.sys.Env.var("PATH") ?? ""
+    for dir in path.split(delim) { if std.path.is_abs(dir) { paths.push(dir.clone()) } }
+    env.push("PATH=${std.text.join(paths, delim)}")
+    for key in transport_vars() {
+        if std.sys.Env.var_non_empty(key) is .Some(value) { env.push("$key=$value") }
+    }
+    if remote.auth != .Anonymous {
+        for key in helper_vars() {
+            if std.sys.Env.var_non_empty(key) is .Some(value) { env.push("$key=$value") }
+        }
+    }
+    if remote.auth == .Manager && std.os.linux() { env.push("GCM_CREDENTIAL_STORE=secretservice") }
+    if remote.auth == .Cli {
+        env.push("GH_HOST=github.com")
+        env.push("GH_PROMPT_DISABLED=1")
+        env.push("GH_NO_UPDATE_NOTIFIER=1")
+        if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(dir) { env.push("XDG_CONFIG_HOME=$dir") }
+    }
+    if remote.auth == .Ssh {
+        // Constant OpenSSH options. No user or repository text in this value.
+        env.push("GIT_SSH_COMMAND=ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no")
+        env.push("GIT_SSH_VARIANT=ssh")
+    }
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = 60000000000
+    let helper = match remote.auth {
+        // Constant GitHub CLI helper, with no interpolation of user input.
+        .Cli => "!gh auth git-credential"
+        .Manager => "manager"
+        .ManagerCore => "manager-core"
+        .Keychain => "osxkeychain"
+        .Libsecret => "libsecret"
+        _ => ""
+    }
+    for opt in ["credential.helper=", "credential.interactive=false", "http.followRedirects=false", "fetch.fsckObjects=true", "transfer.fsckObjects=true"] {
+        cmd.args.push("-c")
+        cmd.args.push(opt.clone())
+    }
+    if !helper.is_empty() { cmd.args.push("-c"); cmd.args.push("credential.helper=$helper") }
+    for a in args { cmd.args.push(a.clone()) }
+    match capture(cmd, stop, limit, true) {
+        .Ok(text) => text.clone()
+        .Err(why) => fail why
+    }
+}
+
+priv fn object_id(value: str) -> str fails { Problem } {
+    let id = value.trim().clone()
+    if id.len() != 40 { fail .InvalidOutput }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { fail .InvalidOutput }
+    }
+    id
+}
+
+priv fn tip(git: str, root: str, name: str, stop: std.tasks.CancelToken) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    object_id(local(git, root, ["rev-parse", "--verify", "--end-of-options", name.clone()], stop)?)?
+}
+
+/// ls-remote validates read access and the exact branch, never write access.
+priv fn advertised(git: str, root: str, remote: Endpoint, branch: str, stop: std.tasks.CancelToken) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    if branch.is_empty() || branch.starts_with("-") || branch == "HEAD" { fail .MissingBranch }
+    let name = "refs/heads/$branch"
+    let _ = local(git, root, ["check-ref-format", name.clone()], stop, 256, false) catch {
+        Problem.Rejected { .. } => fail .MissingBranch
+        why => fail why
+    }
+    let line = transport(git, root, remote, ["ls-remote", "--quiet", "--exit-code", "--refs", "--", remote.url.clone(), name.clone()], stop, false) catch {
+        Problem.Rejected { code: 2 } => fail .MissingBranch
+        why => fail why
+    }
+    let .Some((id, found)) = pair(line, "\t") else { fail .InvalidOutput }
+    if found != name { fail .MissingBranch }
+    object_id(id)?
+}
+
+priv fn fetch_from(git: str, root: str, remote: Endpoint, stop: std.tasks.CancelToken) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let _ = preflight(git, root, stop)?
+    // Cooperative across BloodVault instances. Do not create a lock in the vault.
+    let fd = std.sys.Fs.open(std.path.join(root, ".git/config"), .ReadNonBlockNoFollow) catch { _ => fail .InvalidRoot }
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { _ => fail .Busy }
+    fetch_locked(git, root, remote, stop)?
+}
+
+priv fn fetch_locked(git: str, root: str, remote: Endpoint, stop: std.tasks.CancelToken) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let config = preflight(git, root, stop)?
+    let before = describe(git, root, config, stop)?
+    if before.conflicted { fail .Conflict }
+    if before.staged { fail .Staged }
+    let url = setting(config, "remote.${before.remote}.url")?
+    if url != remote.url { fail .UnsupportedRemote }
+    let branch = before.tracking.branch[11..].clone()
+    let merge = setting(config, "branch.$branch.merge")?
+    let upstream = before.tracking.upstream.clone()
+    let symbolic = try { local(git, root, ["symbolic-ref", "-q", upstream.clone()], stop)? }
+    match symbolic {
+        .Err(Problem.Rejected { code: 1 }) => {}
+        .Err(why) => fail why
+        .Ok(_) => fail .UnsupportedConfig
+    }
+    let head = tip(git, root, "HEAD", stop)?
+    let old = tip(git, root, upstream, stop)?
+    let id = advertised(git, root, remote, merge[11..].clone(), stop)?
+    if id == old { return before }
+    // Download objects without a destination ref. No tags, submodules,
+    // FETCH_HEAD or implicit updates through the user's fetch refspecs.
+    let _ = transport(git, root, remote, [
+        "fetch", "--quiet", "--no-tags", "--no-prune", "--no-write-fetch-head",
+        "--no-recurse-submodules", "--no-auto-maintenance", "--no-write-commit-graph",
+        "--refmap=", "--", url.clone(), merge.clone()
+    ], stop, true)?
+    if advertised(git, root, remote, merge[11..].clone(), stop)? != id { fail .Changed }
+    let _ = local(git, root, ["merge-base", "--is-ancestor", old.clone(), id.clone()], stop) catch {
+        Problem.Rejected { code: 1 } => fail .Unrelated
+        why => fail why
+    }
+    let current = preflight(git, root, stop)?
+    let again = describe(git, root, current, stop)?
+    if again.staged || again.conflicted || again.tracking != before.tracking ||
+        again.remote != before.remote || setting(current, "remote.${before.remote}.url")? != url ||
+        tip(git, root, "HEAD", stop)? != head { fail .Changed }
+    let _ = local(git, root, ["update-ref", "--no-deref", upstream.clone(), id.clone(), old.clone()], stop)?
+    if tip(git, root, upstream, stop)? != id || tip(git, root, "HEAD", stop)? != head { fail .Changed }
+    status(git, root, stop)?
+}
+
+/// Confirm the previously selected URL again before contacting the remote.
+pub fn fetch(git: str, root: str, expected_url: str, auth: Auth, stop: std.tasks.CancelToken) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    fetch_from(git, root, github(expected_url, auth)?, stop)?
+}
+
+/// Reject links, submodules, nonportable names and collisions before writing
+/// any tracked path. A new checkout can opt into tracked settings, never plugins.
+priv fn check_tree(raw: str, settings: bool, existing: bool = false) fails { Problem } {
+    if !raw.is_empty() && !raw.ends_with("\u{0}") { fail .InvalidOutput }
+    let names: std.Set<str> = std.Set.new()
+    let dirs: std.Set<str> = std.Set.new()
+    for record in raw.split("\u{0}") {
+        if record.is_empty() { continue }
+        if !record.starts_with("100644 blob ") && !record.starts_with("100755 blob ") { fail .UnsafePath }
+        let fields = record.split("\t")
+        if fields.len() != 2 { fail .UnsafePath }
+        let path = fields[1].clone()
+        if !portable(path) { fail .UnsafePath }
+        let key = std.text.lower(path)
+        let prefix = ""
+        for part in path.split("/") {
+            let low = std.text.lower(part)
+            if low == ".git" || low == ".gitmodules" || low == "git~1" { fail .UnsafePath }
+            if !prefix.is_empty() {
+                if dirs.insert(prefix.clone()) && !names.insert(std.text.lower(prefix)) { fail .UnsafePath }
+                prefix.push("/")
+            }
+            prefix.push(part)
+        }
+        if key == ".obsidian" || key.starts_with(".obsidian/") {
+            if !settings || (!existing && (key == ".obsidian/plugins" || key.starts_with(".obsidian/plugins/"))) { fail .Protected }
+        }
+        if !names.insert(move key) { fail .UnsafePath }
+    }
+}
+
+priv fn clone_parent(destination: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if !std.path.is_abs(destination) { fail .InvalidRoot }
+    let parent = std.path.parent(destination) catch { _ => fail .InvalidRoot }
+    let leaf = std.path.file_name(destination) catch { _ => fail .InvalidRoot }
+    if leaf.starts_with(".") || vault.path.clean(leaf) != .Some(leaf.clone()) { fail .InvalidRoot }
+    let real = std.sys.Fs.resolve(parent) catch { _ => fail .InvalidRoot }
+    if real != parent || std.path.join(real, leaf) != destination { fail .UnsafePath }
+    if ancestor_repo(destination)? { fail .Nested }
+    if std.sys.Fs.exists(destination) catch { _ => fail .InvalidRoot } { fail .DestinationExists }
+    parent
+}
+
+priv fn clone_from(git: str, destination: str, remote: Endpoint, branch: str, settings: bool, stop: std.tasks.CancelToken, expected: str = "") -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let parent = clone_parent(destination)?
+    let id = advertised(git, parent, remote, branch, stop)?
+    if !expected.is_empty() && id != expected { fail .Changed }
+    // Exclusive mkdir. Never adopt or remove an existing folder. A failed
+    // attempt is left for inspection and is not returned as a working vault.
+    std.sys.Fs.create_dir_mode(destination, 448u32) catch {
+        std.sys.IoError { kind: .Exists, .. } => fail .DestinationExists
+        _ => fail .InvalidRoot
+    }
+    let _ = transport(git, destination, remote, [
+        "clone", "--quiet", "--no-checkout", "--no-local", "--no-recurse-submodules",
+        "--template=", "--single-branch", "--no-tags", "--branch", branch.clone(), "--", remote.url.clone(), "."
+    ], stop, false)?
+    let config = preflight(git, destination, stop)?
+    if setting(config, "remote.origin.url")? != remote.url || tip(git, destination, "HEAD", stop)? != id { fail .Changed }
+    let tree = local(git, destination, ["ls-tree", "-rz", "--full-tree", id.clone()], stop, LIST_LIMIT)?
+    check_tree(tree, settings)?
+    let entries = std.sys.Fs.list(destination) catch { _ => fail .InvalidRoot }
+    if entries.len() != 1 || entries[0].name != ".git" { fail .Changed }
+    let _ = local(git, destination, ["read-tree", id.clone()], stop)?
+    // checkout-index without force refuses to overwrite existing files.
+    let _ = local(git, destination, ["checkout-index", "--all"], stop, LIST_LIMIT)?
+    let report = status(git, destination, stop)?
+    if report.tracking.branch != "refs/heads/$branch" || !report.changes.is_empty() ||
+        report.tracking.ahead != 0 || report.tracking.behind != 0 || tip(git, destination, "HEAD", stop)? != id { fail .Changed }
+    report
+}
+
+/// Only call after the user confirms the target and visibility. Never infer
+/// that a GitHub repository is private from a successful authenticated read.
+pub fn clone_confirmed(git: str, destination: str, url: str, branch: str, auth: Auth, stop: std.tasks.CancelToken, settings: bool = false) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    clone_from(git, destination, github(url, auth)?, branch, settings, stop)?
+}

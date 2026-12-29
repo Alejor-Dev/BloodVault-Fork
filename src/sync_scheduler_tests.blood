@@ -1,0 +1,255 @@
+namespace vault.sync_git
+
+priv fn timed() -> Panel {
+    Panel { policy: Policy { enabled: true }, pin: "bound", schedule: Schedule { mode: .Download } }
+}
+
+priv fn finish_run(mut g: Panel, now: u64, failure: Option<Problem> = .None) {
+    g.request = ""
+    g.failure = failure
+    complete(mut g, now)
+}
+
+test "scheduler coalesces startup, periodic and focus events without catching up" {
+    let g = timed()
+    g.schedule.focus = true
+    assert !due(mut g, 100, false, false, false)
+    assert due(mut g, 700, true, true, false)
+    assert !due(mut g, 701, true, true, false)
+    finish_run(mut g, 1000)
+    assert !due(mut g, 1100, true, true, false)
+    assert due(mut g, 12000, true, true, false)
+    finish_run(mut g, 13000)
+    assert !due(mut g, 312999, false, true, false)
+    assert due(mut g, 313000, false, true, false)
+    finish_run(mut g, 313010)
+    assert due(mut g, 5000000, false, true, false)
+    finish_run(mut g, 5000001)
+    assert !due(mut g, 5000002, false, true, false)
+}
+
+test "scheduler debounces saves, waits for reviews and never reacts to refresh alone" {
+    let g = timed()
+    g.schedule.startup = false
+    g.schedule.minutes = 0
+    for i in 0..100u64 {
+        g.edited()
+        assert !due(mut g, i * 100, false, true, false)
+    }
+    assert !due(mut g, 39899, false, true, false)
+    g.open = true
+    assert !due(mut g, 39900, false, true, false)
+    g.open = false
+    g.busy = true
+    assert !due(mut g, 40000, false, true, false)
+    g.busy = false
+    assert due(mut g, 40001, false, true, false)
+    finish_run(mut g, 40100)
+    g.refresh = true
+    assert !due(mut g, 1000000, true, true, false)
+    assert !due(mut g, 1000000, false, true, true)
+    g.schedule.on_close = true
+    assert due(mut g, 1000000, false, true, true)
+}
+
+test "scheduler retries connectivity with capped backoff and suspends on unsafe errors" {
+    let g = timed()
+    let now: u64 = 1000
+    for delay in [10000u64, 20000u64, 40000u64, 80000u64, 160000u64, 300000u64, 300000u64] {
+        assert due(mut g, now, false, true, false)
+        finish_run(mut g, now, .Some(.Offline))
+        now += delay
+        assert !due(mut g, now - 1, true, true, false)
+    }
+    assert due(mut g, now, false, true, false)
+    finish_run(mut g, now)
+    assert g.timing.delay == 0 && !g.timing.blocked
+    finish_run(mut g, now, .Some(.TimedOut))
+    assert g.timing.delay == 10000
+    for why in [Problem.Diverged, Problem.AuthenticationRequired, Problem.RecoveryRequired, Problem.Changed] {
+        finish_run(mut g, now, .Some(why))
+        assert !due(mut g, now + 900000, true, true, false)
+    }
+    handle(mut g, "root", "pause")
+    assert !g.automatic()
+    handle(mut g, "root", "resume")
+    assert g.request == "status" && !g.timing.blocked
+}
+
+test "scheduler requires an explicit scoped opt-in and invalidates uploads on policy changes" {
+    let g = Panel { policy: Policy { enabled: true }, url: "https://github.com/example/notes.git", auth: .Manager }
+    assert !due(mut g, 123, true, true, false)
+    handle(mut g, "root", "connect")
+    handle(mut g, "root", "schedule")
+    handle(mut g, "root", "choose-upload")
+    handle(mut g, "root", "two-way")
+    assert g.schedule.mode == .Off && g.issue
+    g.input = "PUBLISH"
+    handle(mut g, "root", "two-way")
+    assert g.schedule.mode == .TwoWay && g.input.is_empty()
+    handle(mut g, "root", "attachments")
+    assert g.request == "scope" && !g.policy.attachments && g.schedule.mode == .TwoWay
+    g.request = ""
+    g.screen = .Scope
+    handle(mut g, "root", "confirm-scope")
+    assert g.schedule.mode == .Off && g.policy.attachments
+    handle(mut g, "root", "schedule")
+    handle(mut g, "root", "download")
+    assert g.automatic()
+    handle(mut g, "root", "disconnect")
+    assert !g.automatic()
+}
+
+test "scheduler rejects malformed settings and supports each interval" {
+    for minutes in [0u64, 1u64, 5u64, 10u64, 15u64, 30u64, 60u64] {
+        let c = Schedule { mode: .TwoWay, minutes, focus: true, on_close: true }
+        assert decode_schedule(encode_schedule(c)) == c
+    }
+    for text in ["", "Two-way|5|30|true", "Download|3|60|true|true|true", "Two-way|5|2|false|true|true",
+        "Two-way|5|30|true|false|invalid"] {
+        assert decode_schedule(text).mode == .Off
+    }
+}
+
+test "scheduler cancellation records a manual request without parallel dispatch" {
+    let g = timed()
+    assert due(mut g, 0, false, true, false)
+    g.busy = true
+    handle(mut g, "root", "pause")
+    handle(mut g, "root", "sync")
+    assert g.cancel && g.request == "auto" && g.deferred == "pause"
+}
+
+priv fn enrolled(path: str, parent: str, remote: Endpoint, mode: Mode) -> Panel {
+    let g = Panel { policy: Policy { enabled: true }, url: remote.url.clone(), folder: parent.clone(),
+        auth: remote.auth, branch: "refs/heads/notes/índice", upstream: "refs/remotes/origin/notes/índice",
+        schedule: Schedule { mode } }
+    g.pin = binding(path, g)
+    g
+}
+
+test "sync lab scheduler publishes only to a disposable bare repository and downloads once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let tmp = std.r#test.TempDir.with_prefix("bv-auto")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let base = tmp.path().clone()
+        let seed = fixture_remote(root)
+        let _ = transport(git, base, seed, ["clone", "--quiet", "--bare", "--no-local", "--template=", "--",
+            seed.url.clone(), "remote.git"], stop, false)?
+        let remote = Endpoint { url: "$base/remote.git", protocol: "file", auth: .Manager }
+        let a = "$base/first"
+        let b = "$base/second"
+        let _ = clone_from(git, a, remote, "notes/índice", true, stop)?
+        let _ = clone_from(git, b, remote, "notes/índice", true, stop)?
+        let _ = local(git, a, ["config", "--local", "user.name", "Lab"], stop)?
+        let _ = local(git, a, ["config", "--local", "user.email", "lab@example.invalid"], stop)?
+        let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", base.clone()), ("HOME", base.clone()), ("APPDATA", base.clone()),
+            ("LOCALAPPDATA", base.clone()), ("PATH", std.sys.Env.var("PATH") ?? "")])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let out = enrolled(a, base, remote, .Download)
+            let incoming = enrolled(b, base, remote, .Download)
+            assert (try { store_settings(a, out)? }) is .Ok(_)
+            assert (try { store_settings(b, incoming)? }) is .Ok(_)
+            let first = tip(git, a, "HEAD", stop)?
+            let note = "Home & ideas.md"
+            std.sys.Fs.write("$a/$note", std.bytes.of_str("synced text\n"))?
+            assert (try { automatic_run(mut out, git, device(a), remote, stop)? }) is .Ok(_)
+            assert out.label == "Pending" && tip(git, a, "HEAD", stop)? == first
+            out.schedule.mode = .TwoWay
+            assert (try { automatic_run(mut out, git, device(a), remote, stop)? }) is .Err(.NotApproved)
+            assert (try { store_settings(a, out)? }) is .Ok(_)
+            assert (try { automatic_run(mut out, git, device(a), remote, stop)? }) is .Ok(_)
+            let second = tip(git, a, "HEAD", stop)?
+            assert second != first && out.label == "Synced"
+            assert advertised(git, a, remote, "notes/índice", stop)? == second
+            assert (try { automatic_run(mut out, git, device(a), remote, stop)? }) is .Ok(_)
+            assert tip(git, a, "HEAD", stop)? == second
+            assert tip(git, b, "HEAD", stop)? == first
+            assert (try { automatic_run(mut incoming, git, device(b), remote, stop)? }) is .Ok(_)
+            assert incoming.refresh && incoming.affected == [note.clone()]
+            assert tip(git, b, "HEAD", stop)? == second && vault.disk.open(b, note)?.text == "synced text\n"
+            assert catalog(base, a)?.valid.len() == 1 && catalog(base, b)?.valid.len() == 1
+            // A pre-existing local commit cannot be absorbed into scheduled publication.
+            std.sys.Fs.write("$a/$note", std.bytes.of_str("manual\n"))?
+            let plan = snapshot_plan(git, a, remote, out.policy, stop)?
+            let _ = apply_from(git, device(a), remote, out.policy, plan, base, stop, true)?
+            assert (try { automatic_run(mut out, git, device(a), remote, stop)? }) is .Ok(_)
+            assert out.label == "Pending" && advertised(git, a, remote, "notes/índice", stop)? == second
+            // Both devices now edit the same file independently. Preserve
+            // the three inputs without touching either working copy.
+            incoming.schedule.mode = .TwoWay
+            assert (try { store_settings(b, incoming)? }) is .Ok(_)
+            let changed = "remote edit\n"
+            std.sys.Fs.write("$b/$note", std.bytes.of_str(changed))?
+            assert (try { automatic_run(mut incoming, git, device(b), remote, stop)? }) is .Err(.MissingIdentity)
+            assert tip(git, b, "HEAD", stop)? == second
+            let _ = local(git, b, ["config", "--local", "user.name", "Second"], stop)?
+            let _ = local(git, b, ["config", "--local", "user.email", "second@example.invalid"], stop)?
+            assert (try { automatic_run(mut incoming, git, device(b), remote, stop)? }) is .Ok(_)
+            assert (try { automatic_run(mut out, git, device(a), remote, stop)? }) is .Err(.Diverged)
+            assert vault.disk.open(a, note)?.text == "manual\n"
+            assert vault.disk.open(b, note)?.text == changed
+            assert catalog(base, a)?.valid[0].purpose == "conflict"
+            incoming.pin = "mismatch"
+            assert (try { automatic_run(mut incoming, git, device(b), remote, stop)? }) is .Err(.NotApproved)
+        }
+    }
+}
+
+test "scheduler migrates manual settings safely and respects the vault operation lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bv-timer")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path().clone()
+        let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", base.clone()), ("HOME", base.clone()),
+            ("APPDATA", base.clone()), ("LOCALAPPDATA", base.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let root = "$base/device"
+            let dir = storage(root)
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.write("$dir/settings", std.bytes.of_str("BV5\ntrue\nfalse\nfalse\nManager\nold-pin\nnever"))?
+            let s = device(root)
+            s.git = settings(root)
+            assert s.git.policy.attachments && s.git.pin == "old-pin" && !s.git.automatic()
+            s.git.schedule = Schedule { mode: .Download, minutes: 15, idle: 120, on_close: true }
+            let schedule = encode_schedule(s.git.schedule)
+            std.sys.Fs.write("$dir/settings", std.bytes.of_str("BV6\ntrue\nfalse\nfalse\nManager\nold-pin\nnever\n$schedule"))?
+            assert settings(root).schedule == s.git.schedule && settings(root).profile == Profile {}
+            std.sys.Fs.write("$dir/settings", std.bytes.of_str("BV7\ntrue\nfalse\nfalse\nManager\nold-pin\nnever\n$schedule\nDesk\nSync {device}"))?
+            assert settings(root).policy.attachments && !settings(root).policy.media && settings(root).profile.name == "Desk"
+            s.git.policy.media = true
+            assert (try { store_settings(root, s.git)? }) is .Ok(_)
+            assert settings(root).policy.media
+            assert settings(root).schedule == s.git.schedule
+            save_root(s.git, root)?
+            let lock = std.sys.Fs.open("${s.git.folder}/operation.lock", .ReadWriteCreateNoFollow)?
+            defer std.sys.close_quiet(move lock)
+            std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+            let source = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move source)
+            for action in ["sync", "auto", "commit", "publish", "write"] {
+                s.git.request = action.clone()
+                let result = execute(request(s), source.token())
+                assert result.failure == .Some(.Busy)
+            }
+        }
+    }
+}
+
+test "scheduler uses final startup selection when exiting the settings panel" {
+    let g = Panel { policy: Policy { enabled: true }, url: "https://github.com/example/notes.git" }
+    handle(mut g, "root", "connect")
+    handle(mut g, "root", "schedule")
+    handle(mut g, "root", "download")
+    assert !due(mut g, 10, false, true, false)
+    handle(mut g, "root", "startup")
+    handle(mut g, "root", "on-close")
+    handle(mut g, "root", "close")
+    assert !due(mut g, 100, false, true, false)
+    assert due(mut g, 101, false, true, true)
+}

@@ -1,0 +1,188 @@
+/// Git's NUL-delimited porcelain v1. Preserve names exactly, including spaces
+/// and Unicode. A reported path never grants permission to stage or write it.
+namespace vault.sync_git
+
+pub struct Change {
+    pub xy: str
+    pub path: str
+    pub previous: str = ""
+    pub protected_path: bool = false
+}
+
+pub struct Report {
+    pub tracking: Tracking
+    pub remote: str
+    pub github_url: Option<str> = .None
+    pub changes: Vec<Change>
+    pub staged: bool = false
+    pub conflicted: bool = false
+}
+
+priv const LIST_LIMIT: u64 = 4194304
+
+priv fn protected_path(name: str) -> bool {
+    if vault.path.clean(name) is .Some(same) && same == name {} else { return true }
+    for part in name.split("/") {
+        if vault.path.is_ignored_dir(std.text.ascii_lower_str(part)) { return true }
+    }
+    !vault.path.is_markdown(name)
+}
+
+priv fn changes(raw: str, mut report: Report) fails { Problem } {
+    if raw.is_empty() { return }
+    if !raw.ends_with("\u{0}") { fail .InvalidOutput }
+    let records = raw.split("\u{0}")
+    let i: u64 = 0
+    while i + 1 < records.len() {
+        let row = records[i].clone()
+        i += 1
+        if row.len() < 4 || row.byte(2) != ' ' || !row.is_char_boundary(2) { fail .InvalidOutput }
+        let xy = row[0..2].clone()
+        let path = row[3..].clone()
+        let old = ""
+        if xy != "??" {
+            for j in 0..2 {
+                match xy.byte(j) {
+                    ' ' | 'M' | 'T' | 'A' | 'D' | 'R' | 'C' | 'U' => {}
+                    _ => fail .InvalidOutput
+                }
+            }
+            if xy == "  " { fail .InvalidOutput }
+            if xy.contains("U") || xy == "AA" || xy == "DD" { report.conflicted = true }
+            if xy.byte(0) != ' ' { report.staged = true }
+            if xy.contains("R") || xy.contains("C") {
+                if i + 1 >= records.len() || records[i].is_empty() { fail .InvalidOutput }
+                old = records[i].clone()
+                i += 1
+            }
+        }
+        let protected = protected_path(path) || (!old.is_empty() && protected_path(old))
+        report.changes.push(Change { xy, path, previous: old, protected_path: protected })
+    }
+}
+
+priv fn ancestor_repo(path: str) -> bool needs { std.sys.Fs } fails { Problem } {
+    let here = path.clone()
+    while (try { std.path.parent(here)? }).ok() is .Some(parent) {
+        if parent == here || parent.is_empty() { break }
+        let dot = std.path.join(parent, ".git")
+        if std.sys.Fs.exists(dot) catch { _ => fail .InvalidRoot } {
+            let entry = std.sys.Fs.lstat(dot) catch { _ => fail .InvalidRoot }
+            if !(entry.kind is .Dir) { return true }
+            // A completely empty mount point cannot be a parent worktree.
+            let contents = std.sys.Fs.list(dot) catch { _ => fail .InvalidRoot }
+            if !contents.is_empty() { return true }
+        }
+        here = parent.clone()
+    }
+    false
+}
+
+/// Refuse links (including metadata), nested repos, alternate object stores
+/// and unfinished Git operations before asking Git to examine any content.
+priv fn layout(root: str, stop: std.tasks.CancelToken, recovery: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    if !std.path.is_abs(root) { fail .InvalidRoot }
+    let real = std.sys.Fs.resolve(root) catch { _ => fail .InvalidRoot }
+    if real != root { fail .UnsafePath }
+    let parent = ancestor_repo(root)?
+    let dot = std.path.join(root, ".git")
+    let meta = std.sys.Fs.lstat(dot) catch { _ => {
+        if parent { fail .Subdirectory }
+        fail .InvalidRoot
+    } }
+    if !(meta.kind is .Dir) { fail .InvalidRoot }
+    if parent { fail .Nested }
+    let dirs: Vec<str> = [""]
+    while (try { dirs.pop()? }).ok() is .Some(rel) {
+        if stop.is_cancelled() { fail .Cancelled }
+        let entries = std.sys.Fs.list(std.path.join(root, rel)) catch { _ => fail .InvalidRoot }
+        for entry in entries {
+            let p = if rel.is_empty() { entry.name.clone() } else { "$rel/${entry.name}" }
+            if entry.kind is .Symlink || entry.kind is .Other { fail .UnsafePath }
+            if std.text.eq_ignore_ascii_case(entry.name, ".git") && p != ".git" { fail .Nested }
+            match std.text.ascii_lower_str(p) {
+                ".git/merge_head" | ".git/rebase-merge" | ".git/rebase-apply" | ".git/sequencer" |
+                ".git/cherry_pick_head" | ".git/revert_head" | ".git/bisect_start" |
+                ".git/head.lock" | ".git/config.lock" => fail .PendingOperation
+                ".git/index.lock" => if !recovery || p != ".git/index.lock" || !(entry.kind is .File) { fail .PendingOperation }
+                ".git/info/grafts" | ".git/shallow" | ".gitmodules" | ".git/commondir" | ".git/objects/info/alternates" |
+                ".git/objects/info/http-alternates" | ".git/info/sparse-checkout" | ".git/worktrees" => fail .UnsupportedConfig
+                _ => {}
+            }
+            if entry.kind is .Dir { dirs.push(move p) }
+        }
+    }
+}
+
+priv struct Setting { key: str, value: str }
+
+priv fn preflight(git: str, root: str, stop: std.tasks.CancelToken, recovery: bool = false) -> Vec<Setting> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    if !std.path.is_abs(git) { fail .Unavailable }
+    layout(root, stop, recovery)?
+    let config = local(git, root, ["config", "--file", ".git/config", "--no-includes", "-z", "--list"], stop, 65536, false)?
+    let out: Vec<Setting> = []
+    for item in config.split("\u{0}") {
+        if item.is_empty() { continue }
+        let fields = std.text.splitn(item, "\n", 2)
+        if fields.len() != 2 { fail .UnsupportedConfig }
+        let key = fields[0].clone()
+        let value = fields[1].clone()
+        match key {
+            "core.repositoryformatversion" => if value != "0" { fail .UnsupportedConfig }
+            "core.bare" => if value != "false" { fail .UnsupportedConfig }
+            "core.filemode" | "core.logallrefupdates" | "core.symlinks" | "core.ignorecase" |
+            "core.precomposeunicode" | "core.autocrlf" | "core.eol" | "core.safecrlf" |
+            "user.name" | "user.email" | "user.signingkey" | "commit.gpgsign" | "pull.rebase" | "pull.ff" => {}
+            _ => {
+                let branch = key.starts_with("branch.") && (key.ends_with(".remote") || key.ends_with(".merge") || key.ends_with(".rebase"))
+                let remote = key.starts_with("remote.") && (key.ends_with(".url") || key.ends_with(".fetch") || key.ends_with(".tagopt"))
+                if !branch && !remote { fail .UnsupportedConfig }
+                out.push(Setting { key, value })
+            }
+        }
+    }
+    out
+}
+
+priv fn setting(config: Vec<Setting>, key: str) -> str fails { Problem } {
+    let found = ""
+    for item in config {
+        if item.key == key {
+            if !found.is_empty() || item.value.is_empty() { fail .UnsupportedConfig }
+            found = item.value.clone()
+        }
+    }
+    if found.is_empty() { fail .NoUpstream }
+    found
+}
+
+priv fn describe(git: str, root: str, config: Vec<Setting>, stop: std.tasks.CancelToken) -> Report needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let head = local(git, root, ["symbolic-ref", "-q", "HEAD"], stop) catch {
+        Problem.Rejected { code: 1 } => fail .Detached
+        why => fail why
+    }
+    if !head.starts_with("refs/heads/") { fail .Detached }
+    let name = head[11..].trim().clone()
+    let remote = setting(config, "branch.$name.remote")?
+    let target = setting(config, "branch.$name.merge")?
+    if !target.starts_with("refs/heads/") || remote == "." { fail .UnsupportedRemote }
+    let tracking = match cached(git, root, stop) {
+        .Ok(t) => t.clone()
+        .Err(why) => fail why
+    }
+    if tracking.branch != head.trim() || tracking.upstream != "refs/remotes/$remote/${target[11..]}" { fail .Changed }
+    let report = Report { tracking, remote, changes: [] }
+    let url = setting(config, "remote.${report.remote}.url")?
+    let auth = if url.starts_with("https://") { Auth.Anonymous } else { Auth.Ssh }
+    if (try { github(url, auth)? }).ok() is .Some(endpoint) {
+        report.github_url = .Some(endpoint.url.clone())
+    }
+    let raw = local(git, root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--renames"], stop, LIST_LIMIT)?
+    changes(raw, mut report)?
+    report
+}
+
+pub fn status(git: str, root: str, stop: std.tasks.CancelToken) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let config = preflight(git, root, stop)?
+    describe(git, root, config, stop)?
+}

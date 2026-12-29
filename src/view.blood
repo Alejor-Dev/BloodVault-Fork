@@ -191,7 +191,7 @@ pub fn draw(s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
         if s.palette is .Some(_) { palette(th, s, mut v) }
         if !(s.dialog is .None) { dialog(th, s, mut v) }
         if s.zoomed is .Some(slot) { zoom(th, s, slot, mut v) }
-        keys(s, mut v)
+        if s.git.open { git_panel(th, s, mut v) } else { keys(s, mut v) }
     }
 }
 
@@ -226,6 +226,7 @@ priv fn keys(s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
     v.key(.Char('p'), ctrl, .Commands)
     v.key(.Char('n'), ctrl, .NewNote)
     v.key(.Char('s'), ctrl, .Save)
+    v.key(.Char('s'), ui.Mods { cmd: true, opt: true }, .Git("sync"))
     v.key(.Char('e'), ctrl, .ToggleMode)
     v.key(.Char('w'), ctrl, .CloseActive)
     v.key(.Char('f'), ctrl, .Find)
@@ -272,6 +273,8 @@ priv fn welcome(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
             v.text("text", "Open a folder of Markdown notes. Files stay where they are.", text)
             v.button_box("open", "Open folder", fixed(150.0), fixed(38.0), button, .PickFolder)
             v.text("hint", "Ctrl+O", text)
+            let secondary = v.style(ui.Style { color: .Some(rgb(th.text)), font: ui.Font.sized(14.0, 1), ..press(th, 8.0, .Some(rgb(th.raised))) })
+            v.button_box("github", "Set up GitHub", fixed(150.0), fixed(38.0), secondary, .Git("setup"))
         }
     }
 }
@@ -1464,12 +1467,17 @@ priv fn status(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
         let font = ui.Font.sized(12.0, 0)
         let x: f32 = 16.0
         if !s.root.is_empty() {
+            let label = if s.git.busy { "Working" } else if s.git.policy.enabled && !s.git.paused && !s.git.issue && s.dirty_tabs() > 0 { "Pending" } else { s.git.label.clone() }
+            let link = v.style(ui.Style { font, color: .Some(rgb(if s.git.issue { th.link } else { th.soft })), ..press(th, 4.0) })
+            v.button_box("git", "Git Sync  ·  $label", fixed(140.0), fixed(h), link, .Git("home"))
+            x = 150.0
             let parts: Vec<str> = ["${grouped(s.ix.len())} notes"]
             parts.push(if s.loading { "Reading\u{2026}" } else { "Indexed in ${ms(s.index_ms)}" })
             if s.search_ms is .Some(t) { parts.push("Search ${ms(t)}") }
             if s.ram_mb > 0 { parts.push("${s.ram_mb} MB RAM") }
             for p in parts {
                 let w = v.measure_text(p, font)
+                if x + w > s.w - 255.0 { break }
                 put(mut v, p, x, h / 2.0, w, 12.0, 0, th.muted)
                 x += w + 20.0
             }

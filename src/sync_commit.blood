@@ -1,0 +1,85 @@
+/// Build a candidate with a separate index. The user's index never serves
+/// as the source of the file selection and never receives a staging command.
+namespace vault.sync_git
+
+priv fn require_identity(git: str, root: str, stop: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    for key in ["user.name", "user.email"] {
+        let value = local(git, root, ["config", "--local", "--get", key.clone()], stop) catch {
+            Problem.Rejected { .. } => fail .MissingIdentity
+            why => fail why
+        }
+        if value.trim().is_empty() { fail .MissingIdentity }
+    }
+    let signed = local(git, root, ["config", "--local", "--bool", "--get", "commit.gpgsign"], stop) catch {
+        Problem.Rejected { code: 1 } => "false"
+        why => fail why
+    }
+    if signed.trim() != "false" { fail .UnsupportedConfig }
+}
+
+priv fn validate_candidate(git: str, plan: Plan, tree: str, folder: str, stop: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let raw = local(git, plan.root, ["ls-tree", "-rz", "--full-tree", tree.clone()], stop, LIST_LIMIT)?
+    check_tree(raw, true, true)?
+    let delta = differences(git, plan.root, plan.head, tree, stop)?
+    if delta.len() != plan.files.len() || delta.is_empty() { fail .Changed }
+    for item in plan.files {
+        let match_found = false
+        for change in delta {
+            if item.path == change.path && item.kind == change.kind { match_found = true }
+        }
+        if !match_found { fail .Changed }
+        if item.kind == "D" { continue }
+        let name = item.path.clone()
+        // Use the same attributes as Git add, but hash the reviewed backup.
+        let blob = object_id(local(git, plan.root, ["hash-object", "--path=$name", "--", "$folder/files/$name"], stop)?)?
+        if !vault.path.is_markdown(name) {
+            let raw_id = object_id(local(git, plan.root, ["hash-object", "--no-filters", "--", "$folder/files/$name"], stop)?)?
+            if raw_id != blob { fail .Attributes }
+        }
+        if blob != tip(git, plan.root, "$tree:$name", stop)? { fail .Changed }
+    }
+}
+
+priv fn reserve_index(path: str, data: std.bytes.Bytes) needs { std.sys.Fs } fails { Problem } {
+    let fd = std.sys.Fs.open(path, .CreateNew) catch { _ => fail .Busy }
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data.view_of()) catch { _ => fail .RecoveryRequired }
+    std.sys.Fs.sync(fd, .Stable) catch { _ => fail .RecoveryRequired }
+}
+
+priv fn prepare_record(git: str, plan: Plan, remote: Endpoint, folder: str, stop: std.tasks.CancelToken, profile: Profile = Profile {}) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let root = plan.root.clone()
+    let alternate = "$folder/index.candidate"
+    let prior = std.sys.Fs.read_regular_bounded_nofollow("$folder/index.before", IMAGE_LIMIT) catch { _ => fail .BackupFailed }
+    if digest_of(prior) != plan.index_digest { fail .Changed }
+    store_verified(alternate, prior)?
+    let add: Vec<str> = ["add", "--"]
+    for item in plan.files { add.push(item.path.clone()) }
+    let _ = local(git, root, add, stop, OUTPUT_LIMIT, true, alternate)?
+    let tree = object_id(local(git, root, ["write-tree"], stop, OUTPUT_LIMIT, true, alternate)?)?
+    validate_candidate(git, plan, tree, folder, stop)?
+    let id = object_id(local(git, root, ["-c", "user.useConfigOnly=true", "commit-tree",
+        tree.clone(), "-p", plan.head.clone(), "-m", profile.subject(std.sys.Clock.wall().ns)], stop)?)?
+    if tip(git, root, "$id^", stop)? != plan.head || tip(git, root, "$id^{tree}", stop)? != tree { fail .Changed }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(alternate, IMAGE_LIMIT) catch { _ => fail .BackupFailed }
+    if snapshot_plan(git, root, remote, plan.policy, stop)? != plan { fail .Changed }
+    let lock = "$root/.git/index.lock"
+    journal(folder, "intent", id)?
+    reserve_index(lock, data)?
+    journal(folder, "lock", lock_identity(root)?) catch { _ => fail .RecoveryRequired }
+    // No competing Git writer may stage between comparison and installation.
+    // An ambiguous failure here leaves the recovery point and lock intact.
+    if fingerprint(root, ".git/index")? != plan.index_digest || fingerprint(root, ".git/index.lock")? != digest_of(data) {
+        fail .RecoveryRequired
+    }
+    id
+}
+
+priv fn record(git: str, plan: Plan, remote: Endpoint, folder: str, stop: std.tasks.CancelToken, profile: Profile = Profile {}) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let root = plan.root.clone()
+    let id = prepare_record(git, plan, remote, folder, stop, profile)?
+    let lock = "$root/.git/index.lock"
+    let _ = local(git, root, ["update-ref", "--no-deref", plan.tracking.branch.clone(), id.clone(), plan.head.clone()], stop) catch { _ => fail .RecoveryRequired }
+    std.sys.Fs.rename(lock, "$root/.git/index") catch { _ => fail .RecoveryRequired }
+    id
+}

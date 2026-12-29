@@ -1,0 +1,98 @@
+namespace vault.sync_git
+
+test "GitHub transport validates protocol, host and path before spawning" {
+    assert github("https://github.com/user/vault.git", .Manager)?.protocol == "https"
+    assert github("git@github.com:user/Vault.git", .Ssh)?.protocol == "ssh"
+    assert github("ssh://git@github.com/user/vault", .Ssh)?.protocol == "ssh"
+    for url in ["https://user:secret@github.com/u/r", "file:///tmp/test", "https://github.com.evil/u/r",
+        "https://github.com/u/../r", "https://github.com/u/r?key=value", "http://github.com/u/r", "ext::cmd", "https://github.com/u/r\n"] {
+        assert (try { github(url, .Anonymous)? }) is .Err(.UnsupportedRemote)
+    }
+    assert transport_error(128, "Authentication failed") == .AuthenticationRequired
+    assert transport_error(128, "Could not resolve host") == .Offline
+    assert transport_error(128, "Repository not found") == .AccessDenied
+}
+
+test "clone tree preflight refuses links, traversal, plugins and collisions" {
+    for bad in ["120000 blob abc\tlink", "160000 commit abc\tsub", "100644 blob abc\t../note.md",
+        "100644 blob abc\tNUL.md", "100644 blob abc\t.git/config", "100644 blob abc\ta.md\u{0}100644 blob abc\tA.md",
+        "100644 blob abc\tD/a.md\u{0}100644 blob abc\td/b.md", "100644 blob abc\td\u{0}100644 blob abc\tD/b.md"] {
+        assert (try { check_tree("$bad\u{0}", false)? }) is .Err(.UnsafePath)
+    }
+    assert (try { check_tree("100644 blob a\t.obsidian/app.json\u{0}", false)? }) is .Err(.Protected)
+    assert (try { check_tree("100644 blob a\t.obsidian/plugins/p/main.js\u{0}", true)? }) is .Err(.Protected)
+}
+
+priv fn fixture_remote(root: str) -> Endpoint {
+    Endpoint { url: std.path.join(root, "remote.git"), protocol: "file", auth: .Anonymous }
+}
+
+test "sync lab clones an exact custom branch into a new destination only" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let remote = fixture_remote(root)
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dest = std.path.join(tmp.path(), "Notes & í")
+        assert (try { clone_from(git, dest, remote, "missing", false, stop)? }) is .Err(.MissingBranch)
+        assert !std.sys.Fs.exists(dest)?
+        let report = clone_from(git, dest, remote, "notes/índice", true, stop)?
+        assert report.changes.is_empty() && report.tracking.branch == "refs/heads/notes/índice"
+        for file in ["Home & ideas.md", "image.bin", ".obsidian/app.json", ".gitignore"] {
+            assert std.sys.Fs.read(std.path.join(dest, file))? == std.sys.Fs.read(std.path.join("$root/seed", file))?
+        }
+        assert (try { clone_from(git, dest, remote, "notes/índice", true, stop)? }) is .Err(.DestinationExists)
+        let restricted = std.path.join(tmp.path(), "restricted")
+        assert (try { clone_from(git, restricted, remote, "notes/índice", false, stop)? }) is .Err(.Protected)
+        assert !std.sys.Fs.exists("$restricted/.obsidian")?
+        if std.sys.Env.var("BV_SYNC_PUBLIC_TEST") == .Some("yes") {
+            let public_copy = std.path.join(tmp.path(), "public-copy")
+            let url = "https://github.com/Alejor-Dev/BloodVault-Fork.git"
+            let fresh = clone_confirmed(git, public_copy, url, "feature/github-sync", .Anonymous, stop)?
+            assert fresh.github_url == .Some(url.clone())
+            assert fresh.tracking.upstream == "refs/remotes/origin/feature/github-sync"
+            assert std.sys.Fs.exists("$public_copy/src/main.blood")?
+            assert fetch(git, public_copy, url, .Anonymous, stop)?.tracking == fresh.tracking
+        }
+    }
+}
+
+test "sync lab fetch advances only the expected remote tracking ref" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let remote = fixture_remote(root)
+        let dest = "$root/download"
+        let head = tip(git, dest, "HEAD", stop)?
+        let old = status(git, dest, stop)?
+        assert old.github_url is .None
+        assert (try { fetch_from(git, "$root/rewritten", remote, stop)? }) is .Err(.Unrelated)
+        assert old.tracking.behind == 0 && old.changes.len() == 1
+        assert (try { fetch_from(git, "$root/B", remote, stop)? }) is .Err(.Staged)
+        assert (try { fetch_from(git, "$root/pending", remote, stop)? }) is .Err(.PendingOperation)
+        assert (try { fetch(git, dest, "https://github.com/other/vault", .Anonymous, stop)? }) is .Err(.UnsupportedRemote)
+        let guard = std.sys.Fs.open("$dest/.git/config", .ReadNonBlockNoFollow)?
+        std.sys.Fs.lock(guard, .ExclusiveNonBlocking) catch { _ => {
+            std.sys.close_quiet(move guard)
+            std.r#test.fail_msg("could not acquire test lock")
+            return
+        } }
+        let busy = try { fetch_from(git, dest, remote, stop)? }
+        std.sys.Fs.close(move guard)?
+        assert busy is .Err(.Busy)
+        let new = fetch_from(git, dest, remote, stop)?
+        assert new.tracking.behind == 1 && new.tracking.ahead == 0
+        assert new.changes.len() == 1 && new.changes[0].path == "untouched.md"
+        assert tip(git, dest, "HEAD", stop)? == head
+        assert tip(git, dest, new.tracking.upstream, stop)? == tip(git, "$root/seed", "HEAD", stop)?
+        let same = fetch_from(git, dest, remote, stop)?
+        assert same.tracking == new.tracking
+    }
+}

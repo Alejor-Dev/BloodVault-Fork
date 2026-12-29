@@ -1,0 +1,142 @@
+/// Native configuration cards reuse the editor's fonts, controls and themes.
+namespace vault.view
+
+priv fn setup_pages(th: Look, w: vault.sync_git.Wizard, mut v: ui.View<vault.app.Msg>) {
+    if w.count() == 0 { return }
+    v.row("pages", git_row()) { mut v =>
+        git_button(th, mut v, "gh-prev", "Previous")
+        git_line(mut v, "index", "${w.at + 1} of ${w.count()}", th.soft)
+        git_button(th, mut v, "gh-next", "Next")
+        if w.step == .Repositories {
+            if w.page > 1 { git_button(th, mut v, "gh-earlier", "Earlier page") }
+            if w.count() == 30 { git_button(th, mut v, "gh-more", "Next page") }
+        }
+    }
+}
+
+priv fn github_setup(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
+    let g = s.git
+    let w = g.wizard
+    let i = w.at
+    let auth = vault.sync_git.auth_label(w.auth)
+    match w.step {
+        .Start => {
+            git_line(mut v, "head", "Set up GitHub", th.text, 18.0)
+            git_line(mut v, "help", "${w.version}    /    Use an existing checkout or clone into a new folder.", th.soft)
+            v.row("choices", git_row()) { mut v =>
+                if !s.root.is_empty() && !g.paused { git_button(th, mut v, "gh-existing", "Use this checkout") }
+                git_button(th, mut v, "gh-list", "Browse with GitHub CLI")
+                if g.policy.enabled && !g.paused { git_button(th, mut v, "gh-device", "Device & commits") }
+            }
+            git_input(th, mut v, "owner/repository    ·    Never enter credentials here", g.input)
+            v.row("remote", git_row()) { mut v =>
+                git_button(th, mut v, "gh-method", auth)
+                git_button(th, mut v, "gh-repo", "List branches", true)
+            }
+            git_line(mut v, "account", "Click the method to change it. Browser sign-in uses Git Credential Manager.", th.muted)
+            v.row("account-actions", git_row()) { mut v =>
+                git_button(th, mut v, "gh-browser", "Sign in with browser")
+                git_button(th, mut v, "gh-access", "Manage GitHub access")
+            }
+        }
+        .Repositories => {
+            git_line(mut v, "head", "${w.login}   /   GitHub repositories   /   Page ${w.page}", th.text, 16.0)
+            setup_pages(th, w, mut v)
+            if i < w.count() {
+                git_line(mut v, "name", w.repos[i].name, th.text, 15.0)
+                git_line(mut v, "visibility", w.repos[i].visibility, th.soft)
+            } else { git_line(mut v, "empty", "No repositories returned for this account.", th.soft) }
+            v.row("select", git_row()) { mut v =>
+                if i < w.count() && git_fits(mut v, w.repos[i].name) { git_button(th, mut v, "gh-select", "List branches", true) }
+                git_button(th, mut v, "gh-new", "New private repository")
+            }
+        }
+        .NewRepo => {
+            git_line(mut v, "title", "New private repository for ${w.login}", th.text, 16.0)
+            git_line(mut v, "contents", "GitHub will initialize a README. No notes are uploaded.", th.soft)
+            git_input(th, mut v, "Repository name", g.input)
+            git_button(th, mut v, "gh-name", "Review creation", true)
+        }
+        .ConfirmNew => {
+            git_line(mut v, "title", "Create a private repository on GitHub?", th.text, 16.0)
+            git_line(mut v, "target", w.repository, th.text, 15.0)
+            git_line(mut v, "privacy", "Private access does not provide end-to-end encryption.", th.soft)
+            git_input(th, mut v, "Type the full owner/repository above to confirm", g.input)
+            if g.input == w.repository && git_fits(mut v, w.repository) {
+                git_button(th, mut v, "gh-create", "Create private repository", true)
+            }
+        }
+        .Branches => {
+            git_line(mut v, "title", w.repository, th.text, 15.0)
+            git_line(mut v, "access", "$auth    /    ${w.visibility}    /    Read access verified", th.soft)
+            setup_pages(th, w, mut v)
+            if i < w.count() {
+                git_line(mut v, "branch", w.branches[i].name, th.text, 15.0)
+                git_line(mut v, "id", w.branches[i].id, th.muted)
+                if git_fits(mut v, w.branches[i].name) { git_button(th, mut v, "gh-branch", "Choose branch", true) }
+                else { git_too_long(th, mut v) }
+            }
+        }
+        .Destination => {
+            git_line(mut v, "title", "Choose a new folder", th.text, 16.0)
+            git_line(mut v, "target", "${w.repository}    /    ${w.branch}", th.soft)
+            git_input(th, mut v, "Absolute path to a new folder outside existing vaults", g.input)
+            v.row("folder", git_row()) { mut v =>
+                git_button(th, mut v, "gh-folder", "Choose parent…")
+                git_button(th, mut v, "gh-settings", if w.settings { ".obsidian on" } else { ".obsidian off" })
+                git_button(th, mut v, "gh-review", "Review clone", true)
+            }
+            git_line(mut v, "policy", "Plugin paths are blocked. A blocked file stops the checkout.", th.muted)
+        }
+        .Review => {
+            git_line(mut v, "title", "Review clone    /    ${w.visibility}", th.text, 16.0)
+            git_line(mut v, "repo", w.repository, th.text, 15.0)
+            git_line(mut v, "branch", w.branch, th.soft)
+            git_line(mut v, "tip", w.tip, th.muted)
+            git_line(mut v, "folder", w.folder, th.text, 15.0)
+            git_line(mut v, "auth", "$auth    /    New folder only    /    No upload or automatic sync", th.soft)
+            v.row("confirm", git_row()) { mut v =>
+                git_button(th, mut v, "gh-back", "Change folder")
+                if git_fits(mut v, w.repository) && git_fits(mut v, w.branch) && git_fits(mut v, w.folder) {
+                    git_button(th, mut v, "gh-clone", "Confirm clone", true)
+                } else { git_line(mut v, "long", "A name is too long to verify.", th.link) }
+            }
+        }
+        .Ready => {
+            git_line(mut v, "title", "Ready to open", th.text, 16.0)
+            git_line(mut v, "folder", w.folder, th.soft)
+            git_line(mut v, "policy", "Use a private repo for personal notes. Check visibility before syncing.", th.soft)
+            v.row("finish", git_row()) { mut v =>
+                git_button(th, mut v, "gh-open", "Open & configure", true)
+                if !s.root.is_empty() && !w.copied { git_button(th, mut v, "gh-import", "Review local import") }
+            }
+        }
+        .Import => {
+            git_line(mut v, "head", "Copy Markdown to a new Imported notes folder?", th.text, 16.0)
+            git_line(mut v, "from", s.root, th.soft)
+            git_line(mut v, "to", w.folder, th.soft)
+            setup_pages(th, w, mut v)
+            if i < w.count() { git_line(mut v, "path", w.files[i].path, th.text, 15.0) }
+            git_line(mut v, "policy", "The originals stay in place. No merges, commits or uploads.", th.muted)
+            let fits = git_fits(mut v, s.root)
+            for item in w.files { if !git_fits(mut v, item.path) { fits = false; break } }
+            if !fits { git_too_long(th, mut v) }
+            else if i + 1 == w.count() { git_button(th, mut v, "gh-copy", "Confirm local copies", true) }
+        }
+        .Device => {
+            git_line(mut v, "title", "Local device name", th.text, 16.0)
+            git_line(mut v, "info", "Optional, up to 48 bytes. Use a nickname you can share with collaborators.", th.soft)
+            git_input(th, mut v, "For example, Desktop", g.input)
+            git_button(th, mut v, "gh-template", "Commit message", true)
+        }
+        .Pattern => {
+            git_line(mut v, "title", "Commit message", th.text, 16.0)
+            git_line(mut v, "format", "Use {device}, {date} and {time} for the device name and UTC time.", th.soft)
+            git_line(mut v, "notice", "Manual and automatic commits share this text. Do not include secrets.", th.soft)
+            git_input(th, mut v, "BloodVault Sync - {device} - {date} - {time}", g.input)
+            git_button(th, mut v, "gh-save-device", "Save for this vault", true)
+        }
+    }
+    if w.step != .Start { git_button(th, mut v, "setup", "Back to setup") }
+    if !w.notice.is_empty() { git_line(mut v, "result", w.notice, if w.bad { th.link } else { th.soft }) }
+}

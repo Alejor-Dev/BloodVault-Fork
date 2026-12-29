@@ -1,0 +1,254 @@
+/// Setup has its own transient account and remote selection. Browsing
+/// never rebinds the current vault or changes its automatic sync policy.
+namespace vault.sync_git
+
+@derive(Copy, Eq)
+pub enum Step { Start, Repositories, NewRepo, ConfirmNew, Branches, Destination, Review, Ready, Import, Device, Pattern }
+
+pub struct Wizard {
+    pub step: Step = .Start
+    pub auth: Auth = .Anonymous
+    pub version: str = ""
+    pub login: str = ""
+    pub page: u64 = 1
+    pub repos: Vec<Repository> = []
+    pub repository: str = ""
+    pub visibility: str = "Verify visibility on GitHub"
+    pub branches: Vec<RemoteBranch> = []
+    pub branch: str = ""
+    pub tip: str = ""
+    pub folder: str = ""
+    pub settings: bool = false
+    pub files: Vec<Entry> = []
+    pub copied: bool = false
+    pub activate: bool = false
+    pub at: u64 = 0
+    pub profile: Profile = Profile {}
+    pub notice: str = ""
+    pub bad: bool = false
+}
+
+pub fn Wizard.count(w: Wizard) -> u64 {
+    match w.step {
+        .Repositories => w.repos.len()
+        .Branches => w.branches.len()
+        .Import => w.files.len()
+        _ => 0
+    }
+}
+
+priv fn Wizard.warn(mut w: Wizard, text: str) {
+    w.bad = true
+    w.notice = text.clone()
+}
+
+priv fn setup_action(mut g: Panel, root: str, action: str) {
+    if action == "setup" {
+        forget_preview(mut g)
+        g.screen = .Setup
+        g.wizard = Wizard { auth: g.auth }
+        g.request = "gh-check"
+        return
+    }
+    if g.screen != .Setup { return }
+    let step = g.wizard.step
+    let i = g.wizard.at
+    g.wizard.bad = false
+    g.wizard.notice = ""
+    match action {
+        "gh-prev" => if i > 0 { g.wizard.at -= 1 }
+        "gh-next" => if i + 1 < g.wizard.count() { g.wizard.at += 1 }
+        "gh-existing" => if !root.is_empty() && !g.paused {
+            g.wizard = Wizard {}
+            handle(mut g, root, if g.policy.enabled { "inspect" } else { "enable" })
+        }
+        "gh-method" => if step == .Start {
+            g.wizard.auth = if g.wizard.auth == .Cli { .Ssh } else { next_auth(g.wizard.auth) }
+        }
+        "gh-repo" => if step == .Start {
+            if !repository_name(g.input) { g.wizard.warn("Enter owner/repository without a URL, password or .git suffix."); return }
+            if g.input != g.wizard.repository {
+                g.wizard.visibility = "Verify visibility on GitHub"
+                g.wizard.login = ""
+                g.wizard.page = 1
+            }
+            g.wizard.repository = g.input.clone()
+            g.request = "gh-branches"
+        }
+        "gh-select" => if step == .Repositories && i < g.wizard.repos.len() {
+            g.wizard.repository = g.wizard.repos[i].name.clone()
+            g.wizard.visibility = g.wizard.repos[i].visibility.clone()
+            g.request = "gh-branches"
+        }
+        "gh-branch" => if step == .Branches && i < g.wizard.branches.len() {
+            g.wizard.branch = g.wizard.branches[i].name.clone()
+            g.wizard.tip = g.wizard.branches[i].id.clone()
+            g.wizard.step = .Destination
+            g.input = ""
+        }
+        "gh-new" => if step == .Repositories {
+            g.input = ""
+            g.wizard.step = .NewRepo
+        }
+        "gh-name" => if step == .NewRepo {
+            let target = "${g.wizard.login}/${g.input}"
+            if !repository_name(target) { g.wizard.warn("Choose a short repository name without spaces or slashes."); return }
+            g.wizard.repository = target
+            g.input = ""
+            g.wizard.step = .ConfirmNew
+        }
+        "gh-settings" => if step == .Destination { g.wizard.settings = !g.wizard.settings }
+        "gh-back" => if step == .Review {
+            g.input = g.wizard.folder.clone()
+            g.wizard.step = .Destination
+        }
+        "gh-device" => if g.policy.enabled && !g.paused {
+            g.wizard.profile = g.profile.clone()
+            g.input = g.profile.name.clone()
+            g.wizard.step = .Device
+        }
+        "gh-template" => if step == .Device {
+            g.wizard.profile.name = g.input.trim().clone()
+            g.input = g.wizard.profile.pattern.clone()
+            g.wizard.step = .Pattern
+        }
+        "gh-save-device" => if step == .Pattern {
+            g.wizard.profile.pattern = g.input.trim().clone()
+            if !g.wizard.profile.valid() { g.wizard.warn("Check length, placeholders and the device name."); return }
+            g.profile = g.wizard.profile.clone()
+            g.persist = true
+            g.wizard = Wizard {}
+            g.input = ""
+            g.screen = .Settings
+            g.detail = "Device preferences saved for this vault."
+        }
+        "gh-browser" | "gh-list" | "gh-more" | "gh-earlier" | "gh-create" | "gh-review" |
+        "gh-clone" | "gh-open" | "gh-import" | "gh-copy" => g.request = action.clone()
+        _ => {}
+    }
+}
+
+priv fn check_clone(git: str, w: Wizard, stop: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let report = status(git, w.folder, stop)?
+    let remote = endpoint_for(w.repository, w.auth)?
+    if report.github_url != .Some(remote.url.clone()) || report.tracking.branch != "refs/heads/${w.branch}" ||
+        report.tracking.upstream != "refs/remotes/origin/${w.branch}" || tip(git, w.folder, "HEAD", stop)? != w.tip ||
+        report.staged || report.conflicted { fail .Changed }
+    if !w.copied && !report.changes.is_empty() { fail .Changed }
+}
+
+priv fn setup_work(mut w: Wizard, action: str, input: str, state: vault.app.State, stop: std.tasks.CancelToken) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let found = detect(stop)?
+    let git = found.executable.clone()
+    w.version = found.version.clone()
+    let step = w.step
+    if action == "gh-check" { return }
+    if action == "gh-browser" && step == .Start {
+        sign_in(git, stop)?
+        w.auth = .Manager
+        w.notice = "Browser sign-in finished. Enter a repository to verify access."
+        return
+    }
+    if (action == "gh-list" && step == .Start) || ((action == "gh-more" || action == "gh-earlier") && step == .Repositories) {
+        let cli = find_cli()?
+        let login = account(cli, stop)?
+        if !w.login.is_empty() && w.login != login { fail .Changed }
+        let page = w.page
+        if action == "gh-more" { page += 1 }
+        if action == "gh-earlier" && page > 1 { page -= 1 }
+        let rows = repositories(cli, page, stop)?
+        if rows.is_empty() && page != 1 { w.notice = "End of repository list."; return }
+        w.page = page
+        w.login = login
+        w.auth = .Cli
+        w.repos = rows.clone()
+        w.at = 0
+        w.step = .Repositories
+        return
+    }
+    if action == "gh-create" && step == .ConfirmNew {
+        if input != w.repository { fail .NotApproved }
+        let parts = w.repository.split("/")
+        if parts.len() != 2 || parts[0] != w.login { fail .NotApproved }
+        create_private(find_cli()?, w.login, parts[1], input, stop)?
+        w.visibility = "private"
+        w.step = .Start
+        w.notice = "Private repository created. List branches to continue."
+        return
+    }
+    let remote = endpoint_for(w.repository, w.auth)?
+    if action == "gh-branches" && (step == .Start || step == .Repositories) {
+        w.branches = branches(git, remote, stop)?
+        w.step = .Branches
+        w.at = 0
+        return
+    }
+    if action == "gh-review" && step == .Destination {
+        let folder = input.trim().clone()
+        if !state.root.is_empty() && vault.path.contains(state.root, folder) { fail .UnsafePath }
+        let parent = clone_parent(folder)?
+        if settings(folder).policy.enabled { fail .DestinationExists }
+        if advertised(git, parent, remote, w.branch, stop)? != w.tip { fail .Changed }
+        w.folder = folder
+        w.step = .Review
+        return
+    }
+    if action == "gh-clone" && step == .Review {
+        if w.tip.is_empty() || settings(w.folder).policy.enabled { fail .Changed }
+        let _ = clone_from(git, w.folder, remote, w.branch, w.settings, stop, w.tip)?
+        w.step = .Ready
+        w.notice = "Clone verified. Your original folder is unchanged."
+        return
+    }
+    if state.dirty_tabs() != 0 { fail .Unsaved }
+    for tab in state.tabs { if tab.held { fail .Unsaved } }
+    if action == "gh-open" && step == .Ready {
+        check_clone(git, w, stop)?
+        if settings(w.folder).policy.enabled { fail .Changed }
+        w.activate = true
+        return
+    }
+    if action == "gh-import" && step == .Ready && !w.copied && !state.root.is_empty() {
+        check_clone(git, w, stop)?
+        w.files = import_list(state.root, w.folder, stop)?
+        if w.files.is_empty() { w.notice = "No eligible Markdown notes."; return }
+        w.step = .Import
+        w.at = 0
+        return
+    }
+    if action == "gh-copy" && step == .Import && w.at + 1 == w.files.len() {
+        check_clone(git, w, stop)?
+        copy_import(state.root, w.folder, w.files, stop)?
+        w.copied = true
+        w.step = .Ready
+        w.notice = "Local copies verified. Review changes before committing."
+        return
+    }
+    fail .NotApproved
+}
+
+priv fn run_setup(mut g: Panel, state: vault.app.State, stop: std.tasks.CancelToken) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if g.screen != .Setup { return }
+    let action = g.request.clone()
+    setup_work(mut g.wizard, action, g.input, state, stop) catch {
+        why => {
+            let text = match why {
+                .AccessDenied => if action == "gh-list" || action == "gh-more" || action == "gh-earlier" || action == "gh-create" {
+                    "Check GitHub CLI sign-in and permissions for this account."
+                } else { message(why) }
+                .MissingBranch => "No matching branch. Check that the repository has a commit."
+                .InvalidRoot => "Choose a new absolute path in an existing folder."
+                .UnsupportedRemote => "Use a GitHub repository with a supported authentication method."
+                .DestinationExists => "Choose a new folder with no previous sync settings."
+                .UnsafePath | .Nested => "Use separate folders without links or nested repositories."
+                _ => message(why)
+            }
+            if action == "gh-clone" || action == "gh-copy" {
+                g.wizard.warn("$text Check the destination for partial files.")
+            } else { g.wizard.warn(text) }
+            return
+        }
+    }
+    if action == "gh-create" { g.input = g.wizard.repository.clone() }
+    else { g.input = "" }
+}

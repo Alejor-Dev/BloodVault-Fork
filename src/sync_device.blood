@@ -1,0 +1,37 @@
+/// Optional user-selected attribution. Never infer a device from the host.
+namespace vault.sync_git
+
+@derive(Eq)
+pub struct Profile {
+    pub name: str = ""
+    pub pattern: str = "BloodVault: save vault changes"
+}
+
+priv fn sensitive(value: str) -> bool {
+    let text = std.text.lower(value)
+    for part in ["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "://", "bearer "] {
+        if text.contains(part) { return true }
+    }
+    false
+}
+
+pub fn Profile.valid(profile: Profile) -> bool {
+    if profile.name.len() > 48 || profile.name.trim() != profile.name || profile.pattern.len() > 160 ||
+        profile.pattern.trim().is_empty() || profile.pattern.contains("{device}") && profile.name.is_empty() { return false }
+    for value in [profile.name.clone(), profile.pattern.clone()] {
+        if sensitive(value) { return false }
+        for i in 0..value.len() {
+            if value.byte(i) < 32 || value.byte(i) == 127 { return false }
+        }
+    }
+    let rest = profile.pattern.replace("{device}", "").replace("{date}", "").replace("{time}", "")
+    !rest.contains("{") && !rest.contains("}") && !profile.name.contains("{") && !profile.name.contains("}")
+}
+
+pub fn Profile.subject(profile: Profile, ns: i64) -> str {
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns })
+    if !profile.valid() || stamp.len() < 19 { return "BloodVault: save vault changes" }
+    let message = profile.pattern.replace("{date}", stamp[0..10]).replace("{time}", stamp[11..19]).replace("{device}", profile.name)
+    if sensitive(message) { return "BloodVault: save vault changes" }
+    message
+}
