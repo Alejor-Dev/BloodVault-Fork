@@ -1,9 +1,14 @@
-/// Experimental, local-only Git probe. Only called by the synthetic sync lab.
+/// Optional Git provider. Only called by the sync lab until UI integration.
 /// Tracking refs are cached observations, never permission to modify a vault.
 namespace vault.sync_git
 
 @derive(Copy, Eq, Show)
-pub enum Problem { InvalidRoot, Unavailable, TimedOut, Cancelled, TooLarge, InvalidOutput, Rejected { code: u8 }, Interrupted }
+pub enum Problem {
+    InvalidRoot, Subdirectory, Nested, UnsafePath, UnsupportedConfig, PendingOperation,
+    Unavailable, TimedOut, Cancelled, TooLarge, InvalidOutput, Rejected { code: u8 }, Interrupted,
+    Detached, NoUpstream, UnsupportedRemote, Staged, Conflict, Busy, DestinationExists,
+    MissingBranch, AuthenticationRequired, Offline, AccessDenied, Changed, Protected, Unrelated
+}
 
 @derive(Eq, Show)
 pub struct Tracking {
@@ -20,12 +25,12 @@ priv fn failure(kind: std.sys.IoKind) -> Problem {
     if kind is .TimedOut { .TimedOut } else if kind is .NotFound { .Unavailable } else { .Interrupted }
 }
 
-/// Use one bounded byte stream. Discard stderr at the source, since it may
-/// contain repository URLs, credentials or paths and is never protocol data.
-priv fn capture(cmd: std.sys.Command, stop: std.tasks.CancelToken) -> Result<str, Problem> needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
+/// Local queries discard stderr. Only quiet transport commands combine
+/// streams for error classification. Never forward raw diagnostics.
+priv fn capture(cmd: std.sys.Command, stop: std.tasks.CancelToken, limit: u64 = OUTPUT_LIMIT, network: bool = false) -> Result<str, Problem> needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
     if stop.is_cancelled() { return .Err(.Cancelled) }
     let clock = std.time.Timer.start()
-    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: if network { .MergeStdout } else { .Null }, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { kind, .. } => return .Err(failure(kind)) }
     let data = std.bytes.Bytes.new()
     let eof = false
@@ -45,25 +50,65 @@ priv fn capture(cmd: std.sys.Command, stop: std.tasks.CancelToken) -> Result<str
             std.sys.IoError { kind: .TimedOut, .. } => continue
             std.sys.IoError { kind, .. } => { child.abort(); return .Err(failure(kind)) }
         }
-        if data.len() > OUTPUT_LIMIT { child.abort(); return .Err(.TooLarge) }
+        if data.len() > limit { child.abort(); return .Err(.TooLarge) }
         eof = n == 0
     }
     let status = child.close_exit() catch { std.sys.IoError { kind, .. } => return .Err(failure(kind)) }
     if status is .Code(code) {
-        if code != 0 { return .Err(.Rejected(code)) }
+        if code != 0 {
+            if network { return .Err(transport_error(code, std.text.from_utf8_lossy(data.view_of()))) }
+            return .Err(.Rejected(code))
+        }
     } else { return .Err(.Interrupted) }
     if !std.bytes.is_valid_utf8(data.view_of()) { return .Err(.InvalidOutput) }
     .Ok(std.text.from_utf8_lossy(data.view_of()))
 }
 
-priv enum Query { Refs, Counts }
+priv fn transport_error(code: u8, message: str) -> Problem {
+    let msg = std.text.ascii_lower_str(message)
+    if msg.contains("authentication failed") || msg.contains("could not read username") ||
+        msg.contains("terminal prompts disabled") || msg.contains("permission denied (publickey") || msg.contains("401") {
+        return .AuthenticationRequired
+    }
+    if msg.contains("could not resolve") || msg.contains("failed to connect") || msg.contains("network is unreachable") {
+        return .Offline
+    }
+    if msg.contains("repository not found") || msg.contains("403") || msg.contains("access denied") { return .AccessDenied }
+    .Rejected(code)
+}
 
-priv fn query(git: str, root: str, query_kind: Query, stop: std.tasks.CancelToken) -> Result<str, Problem> needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
+priv fn command(git: str, root: str, repo: bool) -> std.sys.Command {
     let cmd = std.sys.command(git)
     cmd.cwd = root.clone()
     cmd.env = .Some(["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=", "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=", "LC_ALL=C"])
     cmd.timeout_ns = BUDGET_NS
-    cmd.args = ["--no-pager", "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects", "--git-dir=.git", "--work-tree=."]
+    cmd.args = ["--no-pager", "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects",
+        "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
+        "-c", "submodule.recurse=false", "-c", "gc.auto=0"]
+    if repo { cmd.args.push("--git-dir=.git"); cmd.args.push("--work-tree=.") }
+    cmd
+}
+
+priv fn local(git: str, root: str, args: Vec<str>, stop: std.tasks.CancelToken, limit: u64 = OUTPUT_LIMIT, repo: bool = true) -> str needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { Problem } {
+    let cmd = command(git, root, repo)
+    for a in args { cmd.args.push(a.clone()) }
+    match capture(cmd, stop, limit) {
+        .Ok(text) => text.clone()
+        .Err(why) => fail why
+    }
+}
+
+pub fn version(git: str, stop: std.tasks.CancelToken) -> str needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { Problem } {
+    if !std.path.is_abs(git) { fail .Unavailable }
+    let line = local(git, "", ["--version"], stop, 256, false)?
+    if !line.starts_with("git version ") || line.trim().contains("\n") { fail .InvalidOutput }
+    line.trim().clone()
+}
+
+priv enum Query { Refs, Counts }
+
+priv fn query(git: str, root: str, query_kind: Query, stop: std.tasks.CancelToken) -> Result<str, Problem> needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
+    let cmd = command(git, root, true)
     if query_kind is .Refs {
         for a in ["rev-parse", "--symbolic-full-name", "HEAD", "@{upstream}"] { cmd.args.push(a.clone()) }
     } else {
@@ -96,15 +141,13 @@ priv fn parse(refs: str, counts: str) -> Result<Tracking, Problem> {
     .Ok(Tracking { branch, upstream, ahead, behind })
 }
 
-/// The lab supplies a trusted absolute executable and a disposable, ordinary
-/// checkout. Refuse subdirectories, gitfiles and linked .git directories.
+/// Cached upstream counts only. The caller must check the file report separately.
 pub fn inspect(git: str, root: str, stop: std.tasks.CancelToken) -> Result<Tracking, Problem> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
-    if !std.path.is_abs(git) { return .Err(.Unavailable) }
-    if !std.path.is_abs(root) { return .Err(.InvalidRoot) }
-    let dir = std.sys.Fs.lstat(root) catch { _ => return .Err(.InvalidRoot) }
-    if !(dir.kind is .Dir) { return .Err(.InvalidRoot) }
-    let meta = std.sys.Fs.lstat(std.path.join(root, ".git")) catch { _ => return .Err(.InvalidRoot) }
-    if !(meta.kind is .Dir) { return .Err(.InvalidRoot) }
+    let _ = preflight(git, root, stop) catch { why => return .Err(why) }
+    cached(git, root, stop)
+}
+
+priv fn cached(git: str, root: str, stop: std.tasks.CancelToken) -> Result<Tracking, Problem> needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
     let refs = match query(git, root, .Refs, stop) {
         .Ok(text) => text.clone()
         .Err(why) => return .Err(why)

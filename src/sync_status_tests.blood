@@ -1,0 +1,64 @@
+namespace vault.sync_git
+
+priv fn blank() -> Report {
+    Report { tracking: Tracking { branch: "", upstream: "", ahead: 0, behind: 0 }, remote: "", changes: [] }
+}
+
+test "porcelain decodes moves, mixed changes and protected paths" {
+    let report = blank()
+    changes("R  new name.md\u{0}old.md\u{0} D x.md\u{0}?? café.md\u{0}MM .obsidian/app.json\u{0}UU z.md\u{0}", mut report)?
+    assert report.staged && report.conflicted && report.changes.len() == 5
+    assert report.changes[0].previous == "old.md" && report.changes[0].path == "new name.md"
+    assert !report.changes[2].protected_path && report.changes[3].protected_path
+    assert protected_path("../x.md") && protected_path("node_modules/x.md") && protected_path("my.pdf")
+}
+
+test "porcelain refuses partial or malformed records" {
+    for raw in ["?? name.md", "R  name.md\u{0}", "ab v\u{0}", "?? \u{0}", "  x.md\u{0}"] {
+        let report = blank()
+        assert (try { changes(raw, mut report)? }) is .Err(.InvalidOutput)
+    }
+}
+
+test "sync lab detects Git, custom tracking and staged edits without touching the index" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        assert version(git, stop)?.starts_with("git version ")
+        let b = status(git, "$root/B", stop)?
+        assert b.tracking.behind == 1 && b.remote == "cloud"
+        assert b.staged && !b.conflicted && b.changes.len() == 1
+        assert b.changes[0].xy == "MM" && b.changes[0].path == "Home & ideas.md"
+        assert (try { status(git, "$root/seed", stop)? }) is .Err(.NoUpstream)
+        assert (try { status(git, "$root/B/.obsidian", stop)? }) is .Err(.Subdirectory)
+    }
+}
+
+test "sync lab detects pending operations, nested repositories, unsafe config and detached HEAD" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        assert (try { status(git, "$root/pending", stop)? }) is .Err(.PendingOperation)
+        assert (try { status(git, "$root/nested", stop)? }) is .Err(.Nested)
+        assert (try { status(git, "$root/nested/inner", stop)? }) is .Err(.Nested)
+        assert (try { status(git, "$root/unsafe", stop)? }) is .Err(.UnsupportedConfig)
+        assert (try { status(git, "$root/detached", stop)? }) is .Err(.Detached)
+        let r = status(git, "$root/moves", stop)?
+        assert r.changes.len() == 4 && r.staged && !r.conflicted
+        for c in r.changes {
+            match c.path {
+                "new.md" => { assert c.xy == "??" }
+                "image.bin" => { assert c.xy == " D" && c.protected_path }
+                ".obsidian/app.json" => { assert c.xy == " M" && c.protected_path }
+                "renamed note.md" => { assert c.xy == "R " && c.previous == "Home & ideas.md" }
+                _ => std.r#test.fail_msg("unexpected path")
+            }
+        }
+    }
+}

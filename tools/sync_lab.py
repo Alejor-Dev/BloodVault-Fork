@@ -62,6 +62,16 @@ def create_lab(root, executable):
     git(root / "A", "merge", "-q", "--ff-only", "@{upstream}")
     edit(root / "A", "local edit")
     edit(root / "C", "concurrent edit")
+    for case in ("pending", "nested", "unsafe", "detached", "moves"):
+        git(root, "clone", "-q", "--no-local", "-o", "cloud", "remote.git", case)
+    (root / "pending" / ".git" / "MERGE_HEAD").write_bytes(b"incomplete\n")
+    git(root / "nested", "init", "-q", "inner")
+    git(root / "unsafe", "config", "core.fsmonitor", "unexpected-program")
+    git(root / "detached", "switch", "-q", "--detach")
+    git(root / "moves", "mv", NOTE, "renamed note.md")
+    (root / "moves" / "image.bin").unlink()
+    (root / "moves" / "new.md").write_bytes(b"new\n")
+    (root / "moves" / ".obsidian" / "app.json").write_bytes(b'{"lab":true}\n')
     # Preserve a foreign staged change, an unstaged edit and an ignored file.
     b = root / "B"
     (b / NOTE).write_bytes(b"staged\n")
