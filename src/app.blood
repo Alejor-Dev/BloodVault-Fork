@@ -61,6 +61,8 @@ pub enum Choice { Save, Discard, Cancel, Overwrite, Reload, Delete }
 
 @derive(Eq, Show)
 pub enum Msg {
+    Git { action: str }
+    GitText { value: str }
     Window { w: f32, h: f32 }
     Idle
     Grab
@@ -269,6 +271,7 @@ pub enum Node {
 pub struct Back { pub path: str, pub name: str, pub line: u32, pub text: str }
 
 pub struct State {
+    pub git: vault.sync_git.Panel = vault.sync_git.Panel {}
     pub w: f32 = 1280.0
     pub h: f32 = 800.0
     pub root: str = ""
@@ -636,6 +639,7 @@ pub fn State.loaded(mut s: State, root: str, move got: vault.disk.Loaded) {
     s.drop_pictures()
     s.say(if s.skipped > 0 { "${s.skipped} files could not be read" } else { "" }, true)
     if same { return }
+    s.git = vault.sync_git.Panel {}
     s.root = root.clone()
     s.tabs.clear()
     s.places.clear()
@@ -1183,6 +1187,19 @@ priv fn State.focus_editor(s: State, mut cmds: ui.Cmds<Msg>) {
 }
 
 pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
+    // A review is modal. Keep edits, plugins and vault switches out of
+    // the interval between checking a plan and confirming its result.
+    if s.git.open {
+        match m {
+            .Git(_) | .GitText(_) | .Window { .. } | .Idle => {}
+            .Escape => { vault.sync_git.handle(mut s.git, s.root, "close"); return }
+            .Close => {
+                if s.git.busy || !s.git.request.is_empty() { s.git.closing = true; s.git.cancel = true; return }
+                vault.sync_git.handle(mut s.git, s.root, "close")
+            }
+            _ => return
+        }
+    }
     // Anything that is not typing, looking or saving takes the list away.
     match m {
         .Edit(_) | .Idle | .Window { w: _, h: _ } | .Scroll { area: _, by: _ } | .ScrollTo { area: _, part: _ }
@@ -1190,6 +1207,11 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         _ => s.suggest = .None
     }
     match move m {
+        .Git(action) => if !s.root.is_empty() && s.dialog is .None && !s.loading {
+            s.palette = .None
+            vault.sync_git.handle(mut s.git, s.root, action)
+        }
+        .GitText(value) => if s.git.open && !s.git.busy { s.git.input = value.clone() }
         .Window { w, h } => { s.w = w; s.h = h }
         .Idle => {}
         .Grab => s.focus_editor(mut cmds)
@@ -1473,10 +1495,19 @@ priv fn State.app_commands(s: State) -> Vec<(str, str, str)> {
     out.push(("info", "Show or hide the backlinks", ""))
     out.push(("reload", "Read the folder again", "F5"))
     out.push(("folder", "Open another folder", "Ctrl+Shift+O"))
+    for (id, title) in [("sync", "Sync now"), ("fetch", "Fetch remote changes"),
+        ("commit", "Commit local changes"), ("push", "Push changes"), ("status", "Show status"),
+        ("history", "Show history"), ("conflicts", "Resolve conflicts"), ("restore", "Restore version"),
+        ("pause", "Pause synchronization"), ("resume", "Resume synchronization"),
+        ("settings", "Open settings"), ("inspect", "Run diagnostics")] {
+        out.push(("git-$id", "Git Sync: $title", if id == "sync" { "Ctrl+Alt+S" } else { "" }))
+    }
     out
 }
 
 priv fn command_msg(id: str) -> Msg {
+    if id == "git-restore" { return .Git("history") }
+    if id.starts_with("git-") { return .Git(id[4..].clone()) }
     match id {
         "open" => .Palette
         "new-tab" => .NewTab
