@@ -1,0 +1,83 @@
+# Manual Git Sync v0.3
+
+This developer API is in the native Blood namespace `vault.sync_git`.
+Only the lab invokes manual sync. The app has no menu, scheduler, plugin
+capability or automatic publishing path for it. Use disposable repositories
+and a trusted environment. See [running the lab](git-sync.md).
+
+## State transitions
+
+The [manual engine](../src/sync_manual.blood) separates a preview from
+a confirmed operation. The caller owns the editor state and presents the
+plan. A receipt identifies the result of a successful application. Failures
+stop the current operation and require inspection before retrying.
+
+| State or result | Allowed next step |
+| --- | --- |
+| Disabled | Explicitly enable the policy |
+| Saving | Call `request_save`, drain the normal job queue and check the result |
+| Checking | Call `preview` to fetch and compare the current branch and upstream |
+| Current | Leave HEAD and the working copy unchanged |
+| Excluded | Show all excluded names and retain their edits |
+| Ahead | Report the existing local history without publishing it |
+| Commit | Confirm the selected changes, back them up and record one local commit |
+| FastForward | Confirm the target, back up affected paths, advance the branch and queue a refresh |
+| Diverged, Unrelated, Conflict | Preserve the working copy and both histories for review |
+| Receipt | Inspect the resulting HEAD, counts, completion time and recovery folder |
+
+1. Select a trusted Git installation and confirm the GitHub URL, branch
+   and visibility. Enable `Policy` explicitly. A held save blocks the
+   operation. Dirty tabs and queued work must clear before preview and
+   application. The normal save path checks for external changes.
+2. Display the plan's root, URL, tracking refs, commit IDs, action, included
+   paths with change kinds and excluded paths. A change in policy requires
+   a fresh preview. Preview may refresh remote-tracking metadata. It never
+   applies changes to notes. A failed fetch stops the plan, so the caller
+   can keep working locally without creating a new commit.
+3. After confirmation call `apply_confirmed` with exclusive access to
+   editor state and a trusted, existing backup parent outside repositories.
+   Suspend competing writers. The engine takes a cooperative lock, fetches
+   again and recomputes the plan. It compares selected file hashes, index,
+   config, branch, tip IDs and policy before changing local history.
+4. Inspect the receipt. Run the queued refresh after a fast-forward.
+   The existing refresh job rescans the vault and follows clean open tabs.
+   A remote deletion of an open note stops before application.
+5. A caller may separately request publication for a reviewed single
+   commit. The editor has no such caller today. See the
+   [publication limits](git-sync-security.md#publication).
+
+## File policy
+
+Markdown is eligible when enabled. Pictures supported by BloodVault and
+deletions each require an explicit option. A move appears as an addition
+and a deletion. With deletions off, the old name stays in Git and appears
+as excluded. Review both paths before approval. Hidden components,
+Obsidian settings, trash, plugins, caches, common temporary directories,
+unknown formats and nonportable names are excluded. The policy is based on
+paths and extensions. It cannot identify secrets in an eligible note.
+
+Git handles ignored untracked paths and repository attributes. Previously
+tracked files remain subject to Git's normal tracking semantics. Local
+exclusions remain untouched. A protected incoming path blocks the entire
+fast-forward. No partial checkout, stash, rebase or conflict marker is
+used. A dirty working copy and simultaneous incoming commits require
+manual review even if they affect different files.
+
+## Applying changes
+
+[Local recording](../src/sync_commit.blood) requires repository-local
+`user.name` and `user.email` and refuses a required signing workflow.
+The engine copies the index into the recovery directory, stages listed
+literal paths there and compares the candidate tree against the plan.
+It hashes the backed-up content through Git's attribute rules, verifies
+the new commit's parent and tree, reserves the real index lock, compares
+the old index digest and updates the branch with its expected previous ID.
+It installs the candidate index by rename. Pre-existing staged changes,
+unmerged entries and hidden index flags block this path.
+
+For a fast-forward the engine requires a clean checkout, checks the target
+tree and compares affected local files with HEAD. It runs Git with the
+exact target, fast-forward only, no autostash and protection for ignored
+paths. Both operations re-read HEAD, tracking refs, counts and file status.
+See [recovery and limitations](git-sync-security.md#manual-recovery-points)
+and [diagnostics](git-sync-troubleshooting.md).

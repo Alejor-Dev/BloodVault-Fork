@@ -1,4 +1,4 @@
-# Git Sync v0.2 developer lab
+# Git Sync v0.3 developer lab
 
 The optional Blood provider can inspect a checkout, clone a confirmed
 GitHub branch into a new folder and refresh the upstream tracking ref.
@@ -6,8 +6,10 @@ Only native tests call it. The editor has no sync UI or background jobs.
 Opening, saving and searching notes still work independently of Git.
 
 Use disposable test data. A fetch can advance the tracking ref while
-the editor continues to see the old files. There is no command to apply
-remote changes to a live vault, commit local notes or publish them.
+the editor continues to see the old files. The [manual API](git-sync-architecture.md)
+adds reviewed local commits and fast-forwards. Publishing requires a
+separate confirmation and has no live end-to-end validation. The lab
+never runs a push.
 
 ## Run the checks
 
@@ -15,7 +17,7 @@ Follow the [build instructions](../README.md#build) with Blood 0.0.25.
 The [Linux workflow](../.github/workflows/ports.yml) covers the native
 headers, Clang and wgpu. The lab also needs Python 3 (standard library)
 and a recent Git supporting `--no-lazy-fetch`. See the
-[verified toolchain and results](git-sync-benchmarks.md#v02-verification).
+[verified toolchain and results](git-sync-benchmarks.md#v03-verification).
 
 ```sh
 blood pkg fetch
@@ -26,7 +28,7 @@ python3 tools/sync_lab.py
 python3 tools/sync_lab.py --full
 ```
 
-The ordinary suite skips eight integration tests. The first Python command
+The ordinary suite skips fourteen integration tests. The first Python command
 runs just those tests. The second runs the complete suite with temporary
 repositories and the verdict cache disabled. Both work offline once the
 build dependencies are installed. The harness takes no vault or credential
@@ -78,7 +80,7 @@ It does not run Obsidian or its Git plugin. Do not run another sync
 client concurrently on a shared checkout.
 
 See [security and authentication](git-sync-security.md) and
-[diagnostics](git-sync-troubleshooting.md). Before introducing manual
-sync, implement backups, unsaved-buffer checks, an explicit file policy,
-conflict stops and recovery tests. Automatic sync and account management
-are outside this prototype.
+[diagnostics](git-sync-troubleshooting.md). The new tests run
+the editor's autosave and refresh jobs on synthetic notes. Advanced
+conflict handling, automatic recovery, a sync UI, scheduling and account
+management remain outside this prototype.

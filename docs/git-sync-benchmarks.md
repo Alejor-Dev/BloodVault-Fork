@@ -84,3 +84,47 @@ authentication and network costs remain unmeasured.
 | 25000 | 113.260 | 115.181 | 9.912 | 10.377 | 151.6 | 151.8 |
 | 50000 | 243.464 | 238.973 | 22.203 | 21.341 | 298.2 | 298.4 |
 | 100000 | 549.977 | 526.951 | 45.718 | 44.665 | 589.9 | 590.5 |
+
+## v0.3 verification
+
+The full lab at `1e003ee` passed 165 tests before implementation.
+At `ace3861` the same Linux toolchain passed the following checks.
+
+| Check | Observed result |
+| --- | --- |
+| Blood check and native build | Both passed |
+| Default suite | 158 passed, 0 failed, 14 opt-in skips |
+| Full offline lab | 172 passed, 0 failed, 0 skipped |
+| Native lab with optional public HTTPS clone and fetch | 14 passed, 0 failed, 0 skipped |
+| Render under Xvfb and software Vulkan without Git in PATH | Opened the 100-note vault |
+
+These suites overlap. The [integration tests](../src/sync_manual_tests.blood)
+exercise autosave, editor refresh, a move with CRLF preservation, a local
+commit with literal paths and an attachment, a fast-forward, an idempotent
+retry, and failures including stale plans, ignored file collisions,
+protected remote settings, missing identity, unavailable backup storage,
+pre-existing staging, held tabs and divergent commits. Publication guards
+and the argument vector were checked without executing a push.
+
+The [harness](../tools/sync_lab.py) verified 713 protected paths and
+SHA-256 digests in both final lab runs. The download fixture permits
+objects, the tracking ref and its log to change. The incoming fixture
+permits one note, branch, index, ORIG_HEAD and related reflogs to change.
+The racing fixture permits one late edit. The harness checks the resulting
+bytes of both notes separately. Native tests also use disposable temporary
+clones outside that count. No personal notes or user credentials were used.
+
+The original and v0.3 binaries matched byte for byte with the size and
+SHA-256 above. The following medians repeat the paired method with the
+provider inactive. Differences are run-to-run noise. These figures do
+not measure active backup, Git operations or network throughput.
+
+| Notes | Index base ms | Index v0.3 ms | Search base ms | Search v0.3 ms | Peak base MiB | Peak v0.3 MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 1.171 | 1.147 | 0.010 | 0.010 | 11.9 | 11.9 |
+| 1000 | 5.277 | 5.181 | 0.208 | 0.222 | 11.9 | 11.9 |
+| 5000 | 25.274 | 24.431 | 1.548 | 1.555 | 34.8 | 35.1 |
+| 10000 | 46.810 | 49.891 | 3.954 | 3.795 | 63.6 | 64.0 |
+| 25000 | 124.497 | 120.320 | 10.719 | 10.659 | 151.5 | 151.7 |
+| 50000 | 300.063 | 273.122 | 22.604 | 21.712 | 298.2 | 298.4 |
+| 100000 | 558.917 | 518.438 | 43.088 | 44.754 | 590.0 | 590.4 |

@@ -1,4 +1,4 @@
-# Git Sync v0.2 diagnostics
+# Git Sync v0.3 diagnostics
 
 The [lab](git-sync.md) returns typed failures. Keep local work intact and
 inspect the cause before retrying. Never paste secrets or raw Git traces
@@ -22,6 +22,20 @@ English Git diagnostics. A hidden private repository can look missing.
 | TooLarge, InvalidOutput | Check listing size, UTF-8 paths, Git version and repository format. A partial response is unusable. |
 | Rejected | Git returned a nonzero exit code without a recognized category. Check the deployment and local Git status independently. |
 
-There is no automatic recovery or conflict resolver in v0.2. The provider
-does not publish notes. Preserve the working directory and any independent
-backups before investigating a failure.
+## Manual sync
+
+| Problem | Safe response |
+| --- | --- |
+| Disabled | Leave sync off or explicitly enable it before making a new preview. |
+| Unsaved, Busy | Let the editor finish saving. Resolve held tabs and wait for competing operations. |
+| MissingIdentity | Review the repository-local author name and email. Sync never writes Git identity settings. |
+| Protected | Inspect the selected file policy and incoming tree. Settings and plugins stay outside manual sync. |
+| Diverged, Unrelated | Preserve both tips and working copies. Review the histories independently before attempting another sync. |
+| Conflict | Review uncommitted changes, ignored files at incoming paths and open tabs affected by deletions. |
+| NotApproved | Review the exact commit and branch. An existing stack of local commits is outside the publication policy. |
+| BackupFailed | Check the external folder, permissions and free space. Keep any partial backup. |
+| RecoveryRequired | Stop all writers. Inspect the branch, index, working tree and [recovery point](git-sync-security.md#manual-recovery-points) before retrying. |
+
+There is no automatic rollback. After an interrupted publication, confirm the
+remote tip independently before another attempt. A network error cannot prove
+that the remote rejected the update.
