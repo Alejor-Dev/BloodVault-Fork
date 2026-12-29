@@ -51,6 +51,7 @@ test "native panel saves only local settings and restores the selected helper" {
             let g = settings(root)
             assert !g.policy.enabled && !g.folder.is_empty()
             g.policy = Policy { enabled: true, attachments: true }
+            g.profile = Profile { name: "Desk", pattern: "Sync {device}" }
             g.auth = .ManagerCore
             g.url = "https://github.com/example/notes.git"
             handle(mut g, root, "connect")
@@ -59,6 +60,7 @@ test "native panel saves only local settings and restores the selected helper" {
             assert !g.issue
             let loaded = settings(root)
             assert loaded.policy.enabled && loaded.policy.attachments && !loaded.policy.deletions
+            assert loaded.profile == g.profile
             assert loaded.paused && loaded.auth == .ManagerCore && loaded.pin == g.pin
             assert loaded.url.is_empty() && loaded.request.is_empty()
             assert !settings("$base/another").policy.enabled

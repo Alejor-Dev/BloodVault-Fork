@@ -1,0 +1,126 @@
+namespace vault.sync_git
+
+test "GitHub setup limits endpoints and validates repository and branch responses" {
+    assert endpoint_for("me/notes", .Cli)?.url == "https://github.com/me/notes.git"
+    assert endpoint_for("me/notes", .Ssh)?.url == "git@github.com:me/notes.git"
+    for name in ["", "a", "a/b/c", "a/b.git", "a/.git", "a/b?key=x", "a/ghp_example", "x@y/repo", "-a/b", "a-/b", "a/.."] {
+        assert !repository_name(name)
+    }
+    let rows = parse_repositories("me/notes\tprivate\norg/shared\tinternal\n")?
+    assert rows.len() == 2 && rows[1].name == "org/shared"
+    assert (try { parse_repositories("me/test\tunknown")? }) is .Err(.InvalidOutput)
+    assert (try { create_args("me", "notes", "org/notes")? }) is .Err(.NotApproved)
+    assert (try { create_args("me", "notes/other", "me/notes/other")? }) is .Err(.NotApproved)
+    let id = "0123456789012345678901234567890123456789"
+    let row = "$id\trefs/heads/notes/índice\n"
+    assert parse_branches(row)?[0].name == "notes/índice"
+    assert (try { parse_branches("")? }) is .Err(.MissingBranch)
+    for bad in ["$row$row", " $row", "bad\trefs/heads/main", "$id\trefs/tags/main", "$id\trefs/heads/-option"] {
+        assert (try { parse_branches(bad)? }) is .Err(.InvalidOutput)
+    }
+}
+
+test "GitHub setup keeps account selections transient and never enrolls a clone implicitly" {
+    let g = Panel {}
+    handle(mut g, "", "setup")
+    assert g.open && g.screen == .Setup && g.request == "gh-check"
+    g.request = ""
+    g.input = "https://github.com/example/notes"
+    handle(mut g, "", "gh-repo")
+    assert g.wizard.bad && g.request.is_empty()
+    g.wizard.visibility = "private"
+    g.wizard.repository = "old/private"
+    g.input = "example/notes"
+    handle(mut g, "", "gh-repo")
+    assert g.wizard.visibility != "private" && g.request == "gh-branches"
+    g.request = ""
+    g.wizard.step = .Branches
+    g.wizard.branches.push(RemoteBranch { name: "main", id: "selected" })
+    handle(mut g, "", "gh-branch")
+    assert g.wizard.tip == "selected" && g.wizard.step == .Destination
+    handle(mut g, "", "close")
+    assert !g.open && g.wizard.repository.is_empty() && !g.policy.enabled && !g.persist
+}
+
+test "device uses UTC and rejects control characters, unknown placeholders and token prefixes" {
+    let p = Profile { name: "Studio", pattern: "Sync {device} - {date} - {time}" }
+    assert p.valid() && p.subject(0) == "Sync Studio - 1970-01-01 - 00:00:00"
+    assert !Profile { pattern: "{device}" }.valid()
+    for bad in ["", "  ", "line\nbreak", "secret {user}", "ghp_example", "https://me@example.com"] {
+        let profile = Profile { pattern: bad.clone() }
+        assert !profile.valid() && profile.subject(0) == "BloodVault: save vault changes"
+    }
+}
+
+test "GitHub import rechecks source bytes and never merges into an existing directory" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let tmp = std.r#test.TempDir.with_prefix("bv-copy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let a = "$root/source"
+        let b = "$root/clone"
+        std.sys.Fs.make_dir_all("$a/sub")?
+        std.sys.Fs.make_dir_all("$a/.obsidian")?
+        std.sys.Fs.make_dir_all(b)?
+        std.sys.Fs.write("$a/.obsidian/private.md", std.bytes.of_str("excluded"))?
+        std.sys.Fs.write("$a/image.png", std.bytes.of_str("excluded"))?
+        std.sys.Fs.write("$a/sub/é.md", std.bytes.of_str("first"))?
+        let files = import_list(a, b, stop)?
+        assert files.len() == 1 && files[0].path == "sub/é.md"
+        assert (try { import_list(a, "$a/sub", stop)? }) is .Err(.UnsafePath)
+        std.sys.Fs.write("$a/sub/é.md", std.bytes.of_str("[[link]]\r\n"))?
+        assert (try { copy_import(a, b, files, stop)? }) is .Err(.Changed)
+        let current = import_list(a, b, stop)?
+        copy_import(a, b, current, stop)?
+        assert std.sys.Fs.read("$a/sub/é.md")? == std.sys.Fs.read("$b/Imported notes/sub/é.md")?
+        assert (try { copy_import(a, b, current, stop)? }) is .Err(.DestinationExists)
+    }
+}
+
+test "sync lab GitHub CLI double verifies the account and private repository request" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        if !std.os.windows() {
+            let cli = "$root/cli/gh"
+            let source = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move source)
+            let stop = source.token()
+            assert account(cli, stop)? == "test-user"
+            assert repositories(cli, 1, stop)?[0].name == "test-user/notes"
+            assert (try { create_private(cli, "other", "lab", "other/lab", stop)? }) is .Err(.Changed)
+            create_private(cli, "test-user", "lab", "test-user/lab", stop)?
+        }
+    }
+}
+
+test "sync lab selects a pinned branch and writes the configured local commit subject" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let remote = fixture_remote(root)
+        let tmp = std.r#test.TempDir.with_prefix("bv-select")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "copy")
+        let rows = branches(git, remote, stop)?
+        assert rows.len() == 1 && rows[0].name == "notes/índice"
+        let branch = rows[0].name.clone()
+        assert (try { clone_from(git, path, remote, branch, true, stop, "stale")? }) is .Err(.Changed)
+        assert !std.sys.Fs.exists(path)?
+        let _ = clone_from(git, path, remote, branch, true, stop, rows[0].id)?
+        let _ = local(git, path, ["config", "--local", "user.name", "Lab"], stop)?
+        let _ = local(git, path, ["config", "--local", "user.email", "lab@example.invalid"], stop)?
+        std.sys.Fs.write("$path/Home & ideas.md", std.bytes.of_str("change"))?
+        let state = device(path)
+        let policy = Policy { enabled: true }
+        let plan = snapshot_plan(git, path, remote, policy, stop)?
+        let profile = Profile { name: "Studio", pattern: "Saved from {device}" }
+        let _ = apply_from(git, state, remote, policy, plan, tmp.path(), stop, true, profile)?
+        assert local(git, path, ["log", "-1", "--format=%s"], stop)?.trim() == "Saved from Studio"
+    }
+}

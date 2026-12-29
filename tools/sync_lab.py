@@ -43,6 +43,28 @@ def create_lab(root, executable):
         git(folder, "add", "--", NOTE)
         git(folder, "commit", "-qm", text)
 
+    # An isolated GitHub CLI stand-in. Only the explicit account test can
+    # select it. Neither the credential store nor the GitHub API is involved.
+    if os.name == "posix":
+        fake = root / "cli" / "gh"
+        fake.parent.mkdir()
+        fake.write_text(f"#!{sys.executable}\n" + r"""
+import os, sys
+assert 'GH_TOKEN' not in os.environ and 'GITHUB_TOKEN' not in os.environ
+assert sys.argv[1:4] == ['api', '--hostname', 'github.com']
+args = sys.argv[4:]
+if args == ['user', '--jq', '.login']:
+    print('test-user')
+elif args[0] == 'user/repos?sort=updated&per_page=30&page=1':
+    print('test-user/notes\tprivate')
+elif args[0] == 'user/repos':
+    assert args[1:9] == ['--method', 'POST', '--raw-field', 'name=lab', '--field', 'private=true', '--field', 'auto_init=true']
+    print('test-user/lab\tprivate')
+else:
+    sys.exit(2)
+""")
+        fake.chmod(0o700)
+
     seed = root / "seed"
     remote = root / "remote.git"
     git(root, "init", "-q", "-b", BRANCH, "seed")

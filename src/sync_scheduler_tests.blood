@@ -213,6 +213,9 @@ test "scheduler migrates manual settings safely and respects the vault operation
             s.git = settings(root)
             assert s.git.policy.attachments && s.git.pin == "old-pin" && !s.git.automatic()
             s.git.schedule = Schedule { mode: .Download, minutes: 15, idle: 120, on_close: true }
+            let schedule = encode_schedule(s.git.schedule)
+            std.sys.Fs.write("$dir/settings", std.bytes.of_str("BV6\ntrue\nfalse\nfalse\nManager\nold-pin\nnever\n$schedule"))?
+            assert settings(root).schedule == s.git.schedule && settings(root).profile == Profile {}
             assert (try { store_settings(root, s.git)? }) is .Ok(_)
             assert settings(root).schedule == s.git.schedule
             save_root(s.git, root)?
