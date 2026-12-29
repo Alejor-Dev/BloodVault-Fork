@@ -1,4 +1,4 @@
-# Conflicts and recovery in Git Sync v0.7
+# Conflicts and recovery in Git Sync v0.8
 
 The native **Backups** view lists verified points, offers single-file
 restoration and asks for confirmation before a supported index repair.
@@ -24,7 +24,8 @@ calling sequence.
 
 A point covers all eligible tracked and non-ignored untracked Markdown
 notes and supported pictures, including pictures outside the publication
-selection. Hidden settings, plugins, ignored untracked files and unsupported
+selection. PDF and media snapshots require the media option. A large
+attachment can exhaust the snapshot budget. Hidden settings, plugins, ignored untracked files and unsupported
 formats stay outside this scope. This is not a disk image or a complete
 copy of Git's object database.
 
@@ -38,7 +39,7 @@ unsupported entries and pre-existing staging block a resolution.
 The [comparison](../src/sync_conflict.blood) reports changes on one side,
 identical changes, competing edits, independent additions, deletion versus
 editing, rename versus editing, different rename targets, case collisions,
-picture conflicts and working edits. Rename identification uses Git's
+binary attachment conflicts and working edits. Rename identification uses Git's
 50 percent similarity threshold. A heavily edited move can appear as
 separate additions and deletions. Case checks use lowercasing. Filesystem
 Unicode normalization remains unverified.

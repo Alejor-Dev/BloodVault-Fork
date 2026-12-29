@@ -1,4 +1,4 @@
-# Git Sync v0.7 security boundaries
+# Git Sync v0.8 security boundaries
 
 ## Local storage
 
@@ -97,6 +97,22 @@ settings require explicit opt-in. Tracked `.obsidian/plugins` is blocked
 even with that opt-in. Rejection can occur after objects were downloaded.
 The checkout uses no force option. Failures can leave a partial new folder
 for inspection. The provider never removes it or reuses an existing folder.
+
+## Existing Obsidian checkouts
+
+An existing checkout can retain tracked plugin files. BloodVault excludes
+the entire settings directory from local commits. An incoming difference
+in that directory blocks application. The fresh-clone restriction still
+applies. Fetch can place untrusted objects in Git storage. Never enable
+plugins from an untrusted source.
+
+The provider checks changed paths with `git check-attr`. Markdown can
+use Git text and EOL rules. Active filters, encodings and ident expansion
+are unsupported. Attachments must also avoid text conversion. Commit
+validation compares the raw attachment hash with the candidate blob.
+Before applying incoming attachments the provider compares Git's filtered
+checkout bytes with the stored blob. Extension checks do not validate
+file content. Opening untrusted attachments can carry additional risks.
 
 ## Import limits
 

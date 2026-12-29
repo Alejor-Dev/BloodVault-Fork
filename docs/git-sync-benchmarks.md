@@ -339,3 +339,94 @@ consistent speed change. Dedicated idle and incremental sync latency,
 attachment cost, recovery storage and frame time under load were not
 remeasured. Live private authentication, real GitHub repository creation
 and app uploads, Obsidian, Windows and macOS remain unverified.
+
+## v0.8 verification
+
+Linux x86-64 with Blood 0.0.25, Clang 19 and Git 2.56.1. Before the
+changes, v0.7 passed all 200 offline tests. Type checking and the Linux
+build succeeded. The measured v0.8 executable was 6,076,112 bytes, up
+20,480 bytes from v0.7. A 100-note Xvfb smoke run with Git absent from
+PATH showed a window after 109 ms.
+
+| Run | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: |
+| Default suite | 179 | 0 | 25 |
+| Full offline lab | 204 | 0 | 0 |
+| Native lab with anonymous public GitHub clone and fetch | 25 | 0 | 0 |
+
+The suites overlap. Both lab runs verified 831 protected files. New
+coverage includes separate media consent, BV7 migration, case-only
+transitions, device names, active filters, tracked settings and plugin
+metadata, binary recovery and custom upstreams. A native panel exercise
+verified the settings review, a proposed PDF change, confirmation and
+persisted opt-in. HEAD and the protected workspace stayed unchanged.
+
+### Desktop exchange
+
+In a separate Linux test, Obsidian Desktop 1.16.2 and Obsidian Git
+2.45.0 shared a disposable local bare remote with the BloodVault editor
+and provider test harness. The official release archives were checked
+against the published SHA-256 digests. The plugin operated on a
+synthetic vault only. The clients used separate clones and alternated
+writes to the same note on `cloud/notes/índice`.
+
+Obsidian Git committed and pushed the first edit. BloodVault fetched,
+applied, loaded, edited, saved, committed and published the reply. The
+plugin pulled it, Obsidian read the updated note and a second Obsidian
+edit returned to BloodVault. All tips matched after four linear commits.
+Both checkouts passed `git fsck --full`. The PNG, PDF, tracked app
+settings, ignore and attributes files matched the initial bytes.
+Frontmatter, tag, wikilink, relative link and embed survived the exchange.
+
+The last Obsidian append left seven CRLF sequences and one lone LF on
+disk. The BloodVault checkout had eight CRLF sequences under
+`*.md text eol=crlf`. Both normalized to the identical Git blob.
+This demonstrates content preservation under that rule. Byte equality
+between working copies with mixed endings is not guaranteed.
+
+### Local transfer sample
+
+One instrumented run used a tiny synthetic fixture and a local bare
+remote. The incremental change included one Markdown file and three
+256-byte binary payloads (PNG, PDF and MP3 paths). These elapsed times
+include subprocess costs and say little about large files or network delay.
+
+| Operation | ms |
+| --- | ---: |
+| Two local clones including identity and ignored-file setup | 45.409 |
+| Fetch and preview without changes | 22.255 |
+| Four-path preview | 23.498 |
+| Local commit including verified backup | 92.614 |
+| Publication and verification | 84.046 |
+| Preview with cached upstream and application including backup | 138.489 |
+
+The incoming recovery point reported 980 bytes including its index copy.
+Large attachment throughput and frame latency under load remain unmeasured.
+
+### Index and search
+
+One warm-up followed by eight measurements per build and vault size,
+alternating the original application and v0.8. The table shows medians
+with Git Sync inactive. CPU is process time and peak RSS is in MiB.
+
+| Notes | Index base ms | Index v0.8 ms | Search base ms | Search v0.8 ms | CPU base ms | CPU v0.8 ms | RSS base | RSS v0.8 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 1.226 | 1.088 | 0.009 | 0.011 | 4.632 | 5.527 | 11.875 | 11.875 |
+| 1000 | 4.858 | 5.290 | 0.215 | 0.187 | 15.540 | 17.751 | 11.875 | 12.293 |
+| 5000 | 21.671 | 21.604 | 1.206 | 1.247 | 71.407 | 69.844 | 34.381 | 35.713 |
+| 10000 | 42.162 | 40.964 | 3.164 | 3.346 | 138.228 | 137.813 | 63.410 | 64.684 |
+| 25000 | 109.187 | 113.121 | 9.991 | 10.219 | 357.245 | 394.331 | 151.182 | 152.600 |
+| 50000 | 237.396 | 253.573 | 22.493 | 22.653 | 751.870 | 792.837 | 297.920 | 299.172 |
+| 100000 | 547.356 | 594.034 | 47.335 | 46.410 | 1623.198 | 1640.302 | 589.785 | 591.074 |
+
+At 100,000 notes the median index time increased by 46.678 ms (8.5%),
+search decreased by 0.925 ms and peak RSS increased by 1.289 MiB.
+Repeat under controlled load before attributing the change to Git Sync.
+
+### Platform limits
+
+Blood emitted LLVM IR for `x86_64-pc-windows-msvc` and
+`aarch64-apple-darwin`. This checks target code generation only.
+Native linking and execution on Windows and macOS, cross-OS pairs,
+Android, simultaneous writers, private GitHub authentication and app
+uploads to GitHub remain unverified. See the [desktop procedure](git-sync-obsidian.md).

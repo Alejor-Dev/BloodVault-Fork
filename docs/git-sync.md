@@ -1,4 +1,4 @@
-# Git Sync v0.7
+# Git Sync v0.8
 
 Git Sync is an experimental, opt-in feature for GitHub checkouts.
 Use a disposable vault and a trusted local environment. With automatic sync off, opening
@@ -66,7 +66,11 @@ merge subjects or the interpretation of other clients' messages.
    installed HTTPS helper options. SSH URLs select the SSH agent. Configure
    credentials externally. **Confirm repository** remembers a binding to
    this vault and destination. Review it again after changing remotes.
-   Markdown is enabled by default. Attachments and deletions are opt-in.
+   Markdown is enabled by default. **Pictures**, **Media** (PDF, audio
+   and video) and **Deletions** each open a policy review. Confirming
+   changes turns off automation. **Obsidian** lists protected settings
+   changes using local data and cached refs. See [the file policy and
+   desktop guide](git-sync-obsidian.md).
 4. **Check status** reads local files and cached refs. **Fetch** refreshes
    the tracking ref without applying files. **Sync now** (Ctrl+Alt+S or
    Command+Option+S) protects pending drafts, requests a normal save,
@@ -113,7 +117,7 @@ events. Click a value to cycle through the options.
 **Download only** fetches and applies safe fast-forwards on a clean
 checkout. Local edits and existing commits stay local. **Two-way** also
 commits and uploads eligible additions and edits, including untracked
-Markdown and opted-in pictures, without reviewing each file. Verify the
+Markdown and opted-in pictures or media, without reviewing each file. Verify the
 destination, privacy and exclusions first. Select an existing authentication
 method, choose **Two-way…**, type `PUBLISH` and confirm. This approval
 applies to the displayed repository and tracking branch. Enabling an
@@ -136,7 +140,7 @@ Follow the [build instructions](../README.md#build) with Blood 0.0.25.
 The [Linux workflow](../.github/workflows/ports.yml) covers the native
 headers, Clang and wgpu. The lab also needs Python 3 (standard library)
 and a recent Git supporting `--no-lazy-fetch`. See the
-[verified toolchain and results](git-sync-benchmarks.md#v07-verification).
+[verified toolchain and results](git-sync-benchmarks.md#v08-verification).
 
 ```sh
 blood pkg fetch
@@ -147,7 +151,7 @@ python3 tools/sync_lab.py
 python3 tools/sync_lab.py --full
 ```
 
-The ordinary suite skips 24 integration tests. The first Python command
+The ordinary suite skips 25 integration tests. The first Python command
 runs just those tests. The second runs the complete suite with temporary
 repositories and the verdict cache disabled. The two-device test pushes
 only to a disposable bare repository on the local filesystem. Both work offline once the
@@ -196,7 +200,8 @@ The tests compare a CRLF note with frontmatter, a wikilink and a tag,
 a binary attachment, `.gitignore` and explicitly allowed Obsidian settings
 byte for byte after cloning. The normal disk reader and index see B's
 working copy. The lab exercises renames, deletions and untracked files.
-It does not run Obsidian or its Git plugin. Do not run another sync
+The automated lab uses synthetic data. Obsidian Desktop and its Git
+plugin were exercised separately on Linux. Do not run another sync
 client concurrently on a shared checkout.
 
 See [security and authentication](git-sync-security.md) and

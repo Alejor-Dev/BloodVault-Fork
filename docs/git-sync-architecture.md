@@ -1,4 +1,4 @@
-# Git Sync v0.7
+# Git Sync v0.8
 
 The [native view](../src/sync_view.blood), command palette and shortcut
 feed the same [panel state](../src/sync_panel.blood). Each vault starts
@@ -33,9 +33,9 @@ Opening verifies the local checkout again. The normal vault loader handles
 the switch. Existing sync settings at a destination block reuse.
 
 [Import](../src/sync_import.blood) only copies reviewed Markdown into a
-new directory. [Device preferences](../src/sync_device.blood) live in BV7
+new directory. [Device preferences](../src/sync_device.blood) live in BV8
 settings outside the vault. BV5 and BV6 load with the default subject.
-The worker rechecks the saved profile during scheduled runs. Commit subjects
+BV5 through BV7 leave media off. The worker rechecks the saved profile during scheduled runs. Commit subjects
 are passed as one argument and never parsed for synchronization decisions.
 
 ## Scheduled operations
@@ -118,8 +118,11 @@ stop the current operation and require inspection before retrying.
 
 ## File policy
 
-Markdown is eligible when enabled. Pictures supported by BloodVault and
-deletions each require an explicit option. A move appears as an addition
+Markdown is eligible when enabled. Pictures, PDF and media files,
+and deletions have independent review controls. The
+[compatibility checks](../src/sync_obsidian.blood) compare local and
+cached upstream changes against the proposed scope. No fetch or file
+operation is authorized by confirming a preference. A move appears as an addition
 and a deletion. With deletions off, the old name stays in Git and appears
 as excluded. Review both paths before approval. Hidden components,
 Obsidian settings, trash, plugins, caches, common temporary directories,
@@ -130,8 +133,10 @@ Git handles ignored untracked paths and repository attributes. Previously
 tracked files remain subject to Git's normal tracking semantics. Local
 exclusions remain untouched. A protected incoming path blocks the entire
 fast-forward. No partial checkout, stash, rebase or conflict marker is
-used. A dirty working copy and simultaneous incoming commits require
-manual review even if they affect different files.
+used. A dirty working copy normally blocks a fast-forward. When the
+only unstaged changes are under `.obsidian` and the incoming diff leaves
+that directory untouched, those paths remain excluded. Staged changes,
+conflicts and incoming edits to settings still block the update.
 
 ## Applying changes
 
@@ -145,7 +150,7 @@ the old index digest and updates the branch with its expected previous ID.
 It installs the candidate index by rename. Pre-existing staged changes,
 unmerged entries and hidden index flags block this path.
 
-For a fast-forward the engine requires a clean checkout, checks the target
+For a fast-forward the engine checks local exclusions, validates the target
 tree and compares affected local files with HEAD. It runs Git with the
 exact target, fast-forward only, no autostash and protection for ignored
 paths. Both operations re-read HEAD, tracking refs, counts and file status.

@@ -1,4 +1,4 @@
-# Git Sync v0.7 diagnostics
+# Git Sync v0.8 diagnostics
 
 Open **Git Sync → Settings → Diagnostics** for a local check.
 If the status is Unchecked, run **Check status**. If preferences cannot
@@ -15,8 +15,11 @@ English Git diagnostics. A hidden private repository can look missing.
 | BrowserLogin | Check GCM browser support and the OS keychain. Use an already configured method if unavailable. |
 | MissingCli | Install GitHub CLI for account browsing or enter the repository directly. GCM login does not sign in the CLI. |
 | CheckCreation | Check your personal repositories on GitHub. A timeout can occur after creation. Verify private visibility before continuing. |
+| ObsidianChange | Inspect Settings → Obsidian after fetching. Reconcile tracked settings in the owning client before syncing again. |
+| NonPortable, UnsafePath | Check case-only moves, decomposed accents, long paths and device names. Review both histories before renaming anything. |
+| Attributes | Inspect attributes on the affected path. Use the original Git client for LFS and custom filters. Check binary text conversions. |
 | Unavailable | Check the absolute Git executable and trusted PATH entries. |
-| InvalidRoot, Subdirectory, Nested, UnsafePath | Select the canonical repository root. Check links, nested repositories and file names. |
+| InvalidRoot, Subdirectory, Nested | Select the canonical repository root. Check links, nested repositories and file names. |
 | UnsupportedConfig | Inspect the layout and local Git settings. Use an isolated standard clone for testing. Keep security controls enabled. |
 | Detached, NoUpstream, MissingBranch | Confirm the checked-out branch, tracking configuration and exact remote branch name. |
 | UnsupportedRemote | Compare the confirmed GitHub URL and selected protocol with the configured remote. Omit credentials. |
