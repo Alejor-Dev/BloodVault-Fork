@@ -51,17 +51,30 @@ priv fn sample(folder: str, role: str, name: str, id: str) -> str needs { std.sy
 }
 
 priv fn operate(mut g: Panel, mut state: vault.app.State, stop: std.tasks.CancelToken) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    if !g.policy.enabled || g.paused { fail .Disabled }
+    if g.request == "status" || g.request == "inspect" {
+        perform(mut g, mut state, stop)?
+        return
+    }
+    // Serialize manual and timed runs across windows sharing this vault.
+    // Keep the lock outside Git, including across the fetch/apply gap.
+    save_root(g, state.root)?
+    let fd = std.sys.Fs.open("${g.folder}/operation.lock", .ReadWriteCreateNoFollow) catch { _ => fail .BackupFailed }
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { _ => fail .Busy }
+    perform(mut g, mut state, stop)?
+}
+
+priv fn perform(mut g: Panel, mut state: vault.app.State, stop: std.tasks.CancelToken) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
     let action = g.request.clone()
     let root = state.root.clone()
     let policy = g.policy
-    if !policy.enabled || g.paused { fail .Disabled }
     g.detail = ""
     g.issue = false
     let found = detect(stop)?
     g.version = found.version.clone()
     let git = found.executable.clone()
     if action == "history" {
-        save_root(g, root)?
         let list = catalog(g.folder, root)?
         g.points = list.valid.clone()
         g.screen = .History
@@ -103,7 +116,6 @@ priv fn operate(mut g: Panel, mut state: vault.app.State, stop: std.tasks.Cancel
         return
     }
     if action == "backup" {
-        save_root(g, root)?
         let point = checkpoint(git, state, policy, g.folder, stop)?
         g.detail = "Snapshot verified   /   ${point.files.len()} entries   /   ${date(point.created)}"
         return
@@ -125,7 +137,6 @@ priv fn operate(mut g: Panel, mut state: vault.app.State, stop: std.tasks.Cancel
     } else if action == "conflicts" {
         let review = compare(git, state, policy, stop)?
         if review.paths.is_empty() { g.detail = "There are no versions to compare."; return }
-        save_root(g, root)?
         let point = preserve(git, state, policy, review, g.folder, stop)?
         for row in review.paths {
             g.decisions.push(Decision { path: row.path.clone(), choice: .Later })
@@ -157,6 +168,10 @@ priv fn operate(mut g: Panel, mut state: vault.app.State, stop: std.tasks.Cancel
     } else {
         if !g.connected(root) { g.screen = .Settings; fail .UnsupportedRemote }
         let remote = github(g.url, g.auth)?
+        if action == "auto" {
+            automatic_run(mut g, git, state, remote, stop)?
+            return
+        }
         if action == "fetch" {
             let now = fetch(git, root, g.url, g.auth, stop)?
             describe_status(mut g, now, root)
@@ -165,7 +180,6 @@ priv fn operate(mut g: Panel, mut state: vault.app.State, stop: std.tasks.Cancel
             return
         }
         if action == "sync" || action == "commit" {
-            save_root(g, root)?
             if state.dirty_tabs() != 0 {
                 let _ = protect_before_save(git, mut state, policy, g.folder, stop)?
                 if state.jobs.is_empty() { fail .Unsaved }
@@ -235,6 +249,7 @@ pub fn execute(input: Request, stop: std.tasks.CancelToken) -> Panel needs { std
         state.tabs[state.active].held = tab.held
     }
     let g = input.panel.clone()
+    g.failure = .None
     operate(mut g, mut state, stop) catch {
         why => {
             // A cancelled writer may have changed some files already.
@@ -256,5 +271,11 @@ pub fn execute(input: Request, stop: std.tasks.CancelToken) -> Panel needs { std
 pub fn persist(mut g: Panel, root: str) needs { std.sys.Env, std.sys.Fs } {
     if !g.persist { return }
     g.persist = false
-    store_settings(root, g) catch { _ => { g.issue = true; g.detail = "Could not save these preferences outside the vault." } }
+    store_settings(root, g) catch {
+        _ => {
+            g.schedule.mode = .Off
+            g.issue = true
+            g.detail = "Settings write failed. Check saved preferences before restarting."
+        }
+    }
 }

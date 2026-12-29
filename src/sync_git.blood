@@ -1,4 +1,4 @@
-/// Optional Git provider. Invoked explicitly from the native panel or the lab.
+/// Optional Git provider for manual and enrolled scheduled operations.
 /// Tracking refs are cached observations, never permission to modify a vault.
 namespace vault.sync_git
 

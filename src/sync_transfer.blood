@@ -1,5 +1,5 @@
 /// Explicit operations for a caller that has confirmed the repository and
-/// branch. The app never runs these automatically. No push, pull or merge.
+/// branch. Scheduled transfers require prior enrollment for that vault.
 namespace vault.sync_git
 
 @derive(Copy, Eq, Show)

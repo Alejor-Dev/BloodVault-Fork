@@ -1,0 +1,74 @@
+/// Only explicitly enrolled vaults reach this path. Never adopt a local
+/// backlog for publication, resolve conflicts, or approve a deletion here.
+namespace vault.sync_git
+
+/// A second window may have paused or revoked this enrollment.
+priv fn still_enrolled(g: Panel, root: str) needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let saved = settings(root)
+    if !saved.automatic() || saved.pin != g.pin || saved.auth != g.auth ||
+        saved.schedule != g.schedule || saved.policy != g.policy { fail .NotApproved }
+}
+
+priv fn automatic_run(mut g: Panel, git: str, state: vault.app.State, remote: Endpoint, stop: std.tasks.CancelToken) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let root = state.root.clone()
+    if !g.automatic() || !g.connected(root) || remote.url != g.url || remote.auth != g.auth { fail .NotApproved }
+    if g.schedule.mode == .TwoWay && g.auth == .Anonymous { fail .AuthenticationRequired }
+    ready(state, g.policy)?
+    still_enrolled(g, root)?
+    let plan = preview_from(git, state, remote, g.policy, stop) catch {
+        why => {
+            if why == .Diverged || why == .Conflict {
+                let review = compare(git, state, g.policy, stop)?
+                let _ = preserve(git, state, g.policy, review, g.folder, stop)?
+            }
+            fail why
+        }
+    }
+    if plan.tracking.branch != g.branch || plan.tracking.upstream != g.upstream { fail .Changed }
+    g.ahead = plan.tracking.ahead
+    g.behind = plan.tracking.behind
+    if plan.action == .Ahead || plan.tracking.ahead != 0 {
+        g.label = "Pending"
+        g.detail = "Review existing local commits. Automatic sync will not publish them."
+        return
+    }
+    if plan.action == .Excluded || (plan.action == .Commit && g.schedule.mode != .TwoWay) {
+        g.label = "Pending"
+        g.detail = "Local edits remain on this device. Use Sync now to review them."
+        return
+    }
+    if plan.action == .Commit || plan.action == .FastForward {
+        for item in plan.files { if item.kind == "D" { fail .Protected } }
+        if stop.is_cancelled() { fail .Cancelled }
+        // Re-fetch under the provider lock and repeat all plan and backup
+        // checks. An interrupted fast-forward requires a full window refresh.
+        g.refresh = plan.action == .FastForward
+        still_enrolled(g, root)?
+        let receipt = apply_from(git, state, remote, g.policy, plan, g.folder, stop)?
+        if g.refresh {
+            for item in plan.files { g.affected.push(item.path.clone()) }
+        } else {
+            g.receipt = .Some(receipt.clone())
+            if stop.is_cancelled() { fail .Cancelled }
+            still_enrolled(g, root)?
+            let _ = publish_to(git, state, g.policy, remote, receipt, receipt.head, stop)?
+        }
+    }
+    g.receipt = .None
+    let report = status(git, root, stop)?
+    if report.tracking.branch != g.branch || report.tracking.upstream != g.upstream ||
+        report.tracking.ahead != 0 || report.tracking.behind != 0 || report.staged || report.conflicted { fail .Changed }
+    g.ahead = 0
+    g.behind = 0
+    g.pending = report.changes.len()
+    if g.pending > 0 {
+        g.label = "Pending"
+        g.detail = "Upstream checked. Local changes remain."
+        return
+    }
+    still_enrolled(g, root)?
+    g.last = date(std.sys.Clock.wall().ns)
+    g.persist = true
+    g.label = "Synced"
+    g.detail = "Automatic sync verified."
+}

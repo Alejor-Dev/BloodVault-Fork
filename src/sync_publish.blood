@@ -39,10 +39,14 @@ priv fn push_arguments(url: str, branch: str, id: str, expected: str, observed: 
 /// The caller must separately confirm the URL and the full reviewed commit
 /// ID. Unrelated ahead commits, multiple commits and changed remotes stop.
 pub fn publish_confirmed(git: str, state: vault.app.State, policy: Policy, url: str, auth: Auth, receipt: Receipt, approved_id: str, stop: std.tasks.CancelToken) -> Tracking needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    publish_to(git, state, policy, github(url, auth)?, receipt, approved_id, stop)?
+}
+
+priv fn publish_to(git: str, state: vault.app.State, policy: Policy, remote: Endpoint, receipt: Receipt, approved_id: str, stop: std.tasks.CancelToken) -> Tracking needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
     ready(state, policy)?
     let plan = receipt.approved.clone()
-    if policy != plan.policy || state.root != plan.root || url != plan.url { fail .NotApproved }
-    let remote = github(url, auth)?
+    if policy != plan.policy || state.root != plan.root || remote.url != plan.url { fail .NotApproved }
+
     let root = state.root.clone()
     let _ = preflight(git, root, stop)?
     let fd = std.sys.Fs.open("$root/.git/config", .ReadNonBlockNoFollow) catch { _ => fail .InvalidRoot }
@@ -51,7 +55,7 @@ pub fn publish_confirmed(git: str, state: vault.app.State, policy: Policy, url: 
     let branch = outbound(git, remote, receipt, approved_id, stop)?
     let name = branch[11..].clone()
     let observed = advertised(git, root, remote, name, stop)?
-    let args = push_arguments(url, branch, approved_id, plan.target, observed)?
+    let args = push_arguments(remote.url, branch, approved_id, plan.target, observed)?
     if outbound(git, remote, receipt, approved_id, stop)? != branch { fail .Changed }
     let _ = transport(git, root, remote, args, stop, true)?
     if advertised(git, root, remote, name, stop)? != approved_id { fail .Changed }
