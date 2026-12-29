@@ -1,0 +1,124 @@
+namespace vault.sync_git
+
+test "Obsidian media needs separate consent and excludes private state" {
+    let pictures = Policy { enabled: true, attachments: true }
+    let media = Policy { enabled: true, media: true }
+    for name in ["file.PDF", "x.mp3", "x.m4a", "x.ogg", "x.wav", "x.flac", "x.webm", "x.mp4", "x.mov", "x.mkv"] {
+        assert !allowed(name, "M", pictures) && allowed(name, "M", media)
+        assert !allowed(name, "D", media)
+    }
+    for name in [".Obsidian/doc.pdf", ".trash/a.mp3", "cache/v.mp4", "plugins/x.pdf", "file.exe", "a.pdf.md.exe", "pic.png"] {
+        assert !allowed(name, "A", media)
+    }
+    assert obsidian_path(".OBSIDIAN/app.json") && !obsidian_path(".obsidian-backup/x")
+}
+
+test "Obsidian paths reject cross-device aliases without rewriting names" {
+    assert portable("Café/Índice 例.md")
+    for path in ["conIn$$.md", "Lpt².txt", "COM¹.md", "a\\b.md", "AUX.md", "f/../x", "a/b. ", "e\u{301}.md",
+        "a".repeat(241)] {
+        assert !portable(path)
+    }
+    let old = Entry { path: "Notes/Home.md", kind: "D", digest: "" }
+    for path in ["Notes/home.md", "notes/Other.md"] {
+        let next = Entry { path: path.clone(), kind: "A", digest: "" }
+        assert (try { check_transition([old.clone(), next.clone()])? }) is .Err(.NonPortable)
+    }
+    let raw = "100644 blob abc\t.obsidian/plugins/p/main.js\u{0}"
+    assert (try { check_tree(raw, true)? }) is .Err(.Protected)
+    check_tree(raw, true, true)?
+    assert (try { check_tree("100644 blob a\tNotes/x.md\u{0}100644 blob a\tnotes/y.md\u{0}", true, true)? }) is .Err(.UnsafePath)
+}
+
+test "Obsidian policy changes require review and can be cancelled" {
+    let g = Panel { policy: Policy { enabled: true }, screen: .Settings, open: true }
+    handle(mut g, "root", "media")
+    assert g.request == "scope" && g.proposed.media && !g.policy.media && !g.persist
+    g.request = ""
+    handle(mut g, "root", "confirm-scope")
+    assert !g.policy.media
+    g.screen = .Scope
+    g.lines = ["a.pdf", "b.mp3"]
+    handle(mut g, "root", "confirm-scope")
+    assert !g.policy.media
+    handle(mut g, "root", "close")
+    assert !g.policy.media && !g.proposed.media && !g.persist
+}
+
+test "sync lab Obsidian vault exchanges Markdown and binary attachments around protected local settings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let tmp = std.r#test.TempDir.with_prefix("bv-obsidian")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path().clone()
+        let remote = Endpoint { url: "$base/shared.git", protocol: "file", auth: .Anonymous }
+        let _ = transport(git, base, remote, ["clone", "--quiet", "--bare", "--no-local", "--template=", "--",
+            "$root/obsidian", "shared.git"], stop, false)?
+        let a = "$base/desktop"
+        let b = "$base/peer"
+        for path in [a.clone(), b.clone()] {
+            let _ = transport(git, base, remote, ["clone", "--quiet", "--no-local", "--template=", "-o", "cloud", "--",
+                remote.url.clone(), path.clone()], stop, false)?
+            let _ = local(git, path, ["config", "--local", "user.name", "Lab"], stop)?
+            let _ = local(git, path, ["config", "--local", "user.email", "lab@example.invalid"], stop)?
+            std.sys.Fs.make_dir_all("$path/private")?
+            std.sys.Fs.write("$path/private/ignored.md", std.bytes.of_str("ignored"))?
+        }
+        let policy = Policy { enabled: true, attachments: true, media: true }
+        let original = tip(git, a, "HEAD", stop)?
+        let note = "Índice.md"
+        let text = vault.disk.open(a, note)?
+        assert text.crlf && text.text.contains("[[Home]] #lab [PDF](assets/a.pdf) ![[pixel.png]]")
+        std.sys.Fs.write("$a/$note", std.bytes.of_str("${text.text}BloodVault\n".replace("\n", "\r\n")))?
+        let binary = std.sys.Fs.read("$a/unknown.bin")?
+        for item in ["assets/a.pdf", "assets/pixel.png", "assets/music.mp3"] {
+            std.sys.Fs.write("$a/$item", binary.clone())?
+        }
+        std.sys.Fs.write("$a/.obsidian/workspace.json", std.bytes.of_str("private desktop"))?
+        std.sys.Fs.write("$b/.obsidian/app.json", std.bytes.of_str("local settings"))?
+        let g = Panel { policy: Policy { enabled: true }, proposed: policy }
+        let status_a = status(git, a, stop)?
+        scope_review(mut g, git, a, status_a, stop)?
+        assert g.screen == .Scope && g.lines.len() == 4 && g.detail.contains("/    2 ")
+        let plan = preview_from(git, device(a), remote, policy, stop)?
+        assert plan.files.len() == 4 && plan.excluded == [".obsidian/workspace.json"]
+        let sent = apply_from(git, device(a), remote, policy, plan, base, stop)?
+        assert tip(git, a, "HEAD^", stop)? == original
+        let _ = publish_to(git, device(a), policy, remote, sent, sent.head, stop)?
+        let blocked = try { preview_from(git, device(b), remote, Policy { enabled: true }, stop)? }
+        assert blocked is .Err(.Protected) && tip(git, b, "HEAD", stop)? == original
+        let update = preview_from(git, device(b), remote, policy, stop)?
+        assert update.action == .FastForward && update.excluded == [".obsidian/app.json"]
+        let received = apply_from(git, device(b), remote, policy, update, base, stop)?
+        assert received.head == sent.head && received.tracking.upstream == "refs/remotes/cloud/notes/índice"
+        assert checked_text("$b/.obsidian/app.json")? == "local settings"
+        assert checked_text("$b/private/ignored.md")? == "ignored"
+        assert vault.disk.open(b, note)?.crlf && vault.disk.open(b, note)?.text == "${text.text}BloodVault\n"
+        assert !local(git, b, ["show", "HEAD:$note"], stop)?.contains("\r")
+        for item in ["assets/a.pdf", "assets/pixel.png", "assets/music.mp3"] {
+            assert std.sys.Fs.read("$b/$item")? == binary
+        }
+        assert std.sys.Fs.read("${received.backup}/files/assets/a.pdf")? == std.sys.Fs.read("$root/obsidian/assets/a.pdf")?
+        for name in [".obsidian/plugins/obsidian-git/manifest.json", ".gitignore", ".gitattributes", "unknown.bin"] {
+            assert std.sys.Fs.read("$b/$name")? == std.sys.Fs.read("$root/obsidian/$name")?
+        }
+        // An existing plugin is inert for unrelated notes, but an update
+        // from an external client must block the whole incoming change.
+        let manifest = ".obsidian/plugins/obsidian-git/manifest.json"
+        std.sys.Fs.write("$a/$manifest", std.bytes.of_str("{}"))?
+        std.sys.Fs.write("$a/incoming.md", std.bytes.of_str("do not partially apply\r\n"))?
+        let _ = local(git, a, ["add", "--", manifest.clone(), "incoming.md"], stop)?
+        let _ = local(git, a, ["commit", "-qm", "external settings update"], stop)?
+        let _ = transport(git, a, remote, ["push", "--quiet", "--", remote.url.clone(), "HEAD:refs/heads/notes/índice"], stop, true)?
+        assert (try { preview_from(git, device(b), remote, policy, stop)? }) is .Err(.ObsidianChange)
+        assert !std.sys.Fs.exists("$b/incoming.md")? && tip(git, b, "HEAD", stop)? == sent.head
+        assert std.sys.Fs.read("$b/$manifest")? == std.sys.Fs.read("$root/obsidian/$manifest")?
+        std.sys.Fs.write("$a/big.wav", binary.clone())?
+        assert (try { snapshot_plan(git, a, remote, policy, stop)? }) is .Err(.Attributes)
+        assert tip(git, b, "HEAD", stop)? == sent.head
+    }
+}

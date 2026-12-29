@@ -65,6 +65,27 @@ else:
 """)
         fake.chmod(0o700)
 
+    # A pre-existing vault with a tracked plugin manifest. Only inert
+    # synthetic data is stored here. The lab never installs plugin code.
+    vault = root / "obsidian"
+    git(root, "init", "-q", "-b", BRANCH, "obsidian")
+    files = {
+        ".obsidian/app.json": b'{"attachmentFolderPath":"assets"}\n',
+        ".obsidian/plugins/obsidian-git/manifest.json": b'{"id":"obsidian-git"}\n',
+        ".gitignore": b".trash/\nprivate/\n",
+        ".gitattributes": b"*.md text eol=crlf\n*.pdf -text\n*.png -text\n*.mp3 -text\n*.wav filter=lfs\n",
+        "Índice.md": b"---\ntags: [lab]\n---\n[[Home]] #lab [PDF](assets/a.pdf) ![[pixel.png]]\n",
+        "assets/a.pdf": b"%PDF-1.4\n\x00\xff\r\n%%EOF\n",
+        "assets/pixel.png": b"\x89PNG\r\n\x1a\n\x00",
+        "unknown.bin": bytes(range(256)),
+    }
+    for name, content in files.items():
+        path = vault / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content.replace(b"\n", b"\r\n") if name.endswith(".md") else content)
+    git(vault, "add", "--", *files)
+    git(vault, "commit", "-qm", "vault backup: desktop")
+
     seed = root / "seed"
     remote = root / "remote.git"
     git(root, "init", "-q", "-b", BRANCH, "seed")
