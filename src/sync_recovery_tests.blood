@@ -51,3 +51,53 @@ test "sync lab reopens a held buffer and restores selected binary and text copie
         assert fingerprint(path, name)? == draft.digest
     }
 }
+
+test "sync lab recovers each side of interrupted ref installation and refuses foreign locks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let remote = fixture_remote(root)
+        let policy = Policy { enabled: true }
+        for phase in ["before", "after", "foreign"] {
+            let path = std.path.join(tmp.path(), phase)
+            let _ = clone_from(git, path, remote, "notes/índice", true, stop)?
+            let _ = local(git, path, ["config", "--local", "user.name", "Lab"], stop)?
+            let _ = local(git, path, ["config", "--local", "user.email", "lab@example.invalid"], stop)?
+            let state = device(path)
+            std.sys.Fs.write("$path/New.md", std.bytes.of_str("keep this!\n"))?
+            let plan = preview_from(git, state, remote, policy, stop)?
+            let folder = backup(git, state, plan, tmp.path(), stop)?
+            let id = prepare_record(git, plan, remote, folder, stop)?
+            if phase == "after" {
+                let _ = local(git, path, ["update-ref", "--no-deref", plan.tracking.branch.clone(), id.clone(), plan.head.clone()], stop)?
+            }
+            // Simulate a fresh session with only the on-disk journal.
+            let restarted = device(path)
+            let points = history(tmp.path(), path)?
+            assert points.len() == 1 && !points[0].completed
+            if phase == "foreign" {
+                std.sys.Fs.write("$path/.git/index.lock", std.bytes.of_str("other writer"))?
+                assert (try { recover_confirmed(git, mut restarted, policy, folder, .ParkIndex, stop)? }) is .Err(.Busy)
+                assert checked_text("$path/.git/index.lock")? == "other writer"
+                continue
+            }
+            let expected = if phase == "after" { Recovery.InstallIndex } else { Recovery.ParkIndex }
+            assert interruption(git, path, folder, stop)? == expected
+            assert recover_confirmed(git, mut restarted, policy, folder, expected, stop)? == .Complete
+            assert interruption(git, path, folder, stop)? == .Complete
+            let report = status(git, path, stop)?
+            assert !report.staged && !report.conflicted
+            if phase == "after" {
+                assert report.changes.is_empty() && tip(git, path, "HEAD", stop)? == id
+            } else {
+                assert report.changes.len() == 1 && tip(git, path, "HEAD", stop)? == plan.head
+            }
+            assert checked_text("$path/New.md")? == "keep this!\n"
+        }
+    }
+}

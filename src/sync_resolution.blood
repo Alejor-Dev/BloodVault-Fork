@@ -133,6 +133,7 @@ pub fn resolve_confirmed(git: str, mut state: vault.app.State, policy: Policy, p
     if tip(git, root, "$next^1", stop)? != review.head || tip(git, root, "$next^2", stop)? != review.target ||
         tip(git, root, "$next^{tree}", stop)? != tree { fail .Changed }
     if resolution_preview(git, state, policy, review, plan.decisions, stop)? != plan { fail .Changed }
+    journal(point.folder, "intent", next)?
     let _ = local(git, root, ["merge", "--quiet", "--ff-only", "--no-autostash", "--no-overwrite-ignore",
         "--no-edit", "--no-stat", next.clone()], stop) catch { _ => fail .RecoveryRequired }
     let report = status(git, root, stop)?

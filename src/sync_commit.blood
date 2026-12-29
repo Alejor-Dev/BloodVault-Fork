@@ -43,7 +43,7 @@ priv fn reserve_index(path: str, data: std.bytes.Bytes) needs { std.sys.Fs } fai
     std.sys.Fs.sync(fd, .Stable) catch { _ => fail .RecoveryRequired }
 }
 
-priv fn record(git: str, plan: Plan, remote: Endpoint, folder: str, stop: std.tasks.CancelToken) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+priv fn prepare_record(git: str, plan: Plan, remote: Endpoint, folder: str, stop: std.tasks.CancelToken) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
     let root = plan.root.clone()
     let alternate = "$folder/index.candidate"
     let prior = std.sys.Fs.read_regular_bounded_nofollow("$folder/index.before", IMAGE_LIMIT) catch { _ => fail .BackupFailed }
@@ -60,12 +60,21 @@ priv fn record(git: str, plan: Plan, remote: Endpoint, folder: str, stop: std.ta
     let data = std.sys.Fs.read_regular_bounded_nofollow(alternate, IMAGE_LIMIT) catch { _ => fail .BackupFailed }
     if snapshot_plan(git, root, remote, plan.policy, stop)? != plan { fail .Changed }
     let lock = "$root/.git/index.lock"
+    journal(folder, "intent", id)?
     reserve_index(lock, data)?
+    journal(folder, "lock", lock_identity(root)?) catch { _ => fail .RecoveryRequired }
     // No competing Git writer may stage between comparison and installation.
     // An ambiguous failure here leaves the recovery point and lock intact.
     if fingerprint(root, ".git/index")? != plan.index_digest || fingerprint(root, ".git/index.lock")? != digest_of(data) {
         fail .RecoveryRequired
     }
+    id
+}
+
+priv fn record(git: str, plan: Plan, remote: Endpoint, folder: str, stop: std.tasks.CancelToken) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let root = plan.root.clone()
+    let id = prepare_record(git, plan, remote, folder, stop)?
+    let lock = "$root/.git/index.lock"
     let _ = local(git, root, ["update-ref", "--no-deref", plan.tracking.branch.clone(), id.clone(), plan.head.clone()], stop) catch { _ => fail .RecoveryRequired }
     std.sys.Fs.rename(lock, "$root/.git/index") catch { _ => fail .RecoveryRequired }
     id

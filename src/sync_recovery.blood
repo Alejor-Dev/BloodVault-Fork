@@ -133,6 +133,7 @@ pub fn restore_confirmed(git: str, mut state: vault.app.State, policy: Policy, p
         }
     }
     seal_point(mut before)?
+    journal(before.folder, "intent", plan.head)?
     if restore_preview(git, state, policy, plan.source, plan.selected, stop)? != plan { fail .Changed }
     for i in 0..plan.selected.len() {
         if stop.is_cancelled() { fail .RecoveryRequired }

@@ -221,6 +221,7 @@ priv fn apply_from(git: str, state: vault.app.State, remote: Endpoint, policy: P
         if plan.action == .Commit {
             expected = record(git, plan, remote, folder, stop)?
         } else {
+            journal(folder, "intent", plan.target)?
             // Never merge divergent histories. This exact object was reviewed.
             let _ = local(git, root, ["merge", "--quiet", "--ff-only", "--no-autostash",
                 "--no-overwrite-ignore", "--no-edit", "--no-stat", plan.target.clone()], stop) catch { _ => fail .RecoveryRequired }

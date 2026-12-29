@@ -1,0 +1,80 @@
+/// Recovery is explicit and idempotent. Neither branch refs nor working
+/// files are reset. A foreign or partially written lock is never claimed.
+namespace vault.sync_git
+
+@derive(Copy, Eq, Show)
+pub enum Recovery { Complete, Deferred, ReviewFiles, InstallIndex, ParkIndex, VerifyResult }
+
+priv fn journal(folder: str, key: str, value: str) needs { std.sys.Fs } fails { Problem } {
+    store_text("$folder/$key.tsv", value)?
+    store_text("$folder/$key.sha256", fingerprint(folder, "$key.tsv")?)?
+}
+
+priv fn lock_identity(root: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let meta = std.sys.Fs.lstat("$root/.git/index.lock") catch { _ => fail .Busy }
+    if !(meta.kind is .File) || meta.nlink != 1 { fail .Busy }
+    let hash = fingerprint(root, ".git/index.lock")?
+    "${meta.dev}\t${meta.inode}\t${meta.inode_hi}\t${meta.changed.ns}\t$hash"
+}
+
+pub fn interruption(git: str, root: str, folder: str, stop: std.tasks.CancelToken) -> Recovery needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let point = reopen(folder, root)?
+    if point.completed { return .Complete }
+    if !(std.sys.Fs.exists("$folder/intent.sha256") catch { _ => fail .CorruptBackup }) {
+        if point.purpose == "conflict" { return .Deferred }
+        return .ReviewFiles
+    }
+    let expected = object_id(read_sealed(folder, "intent")?)?
+    let _ = preflight(git, root, stop, true)?
+    if fingerprint(root, ".git/config")? != point.config ||
+        local(git, root, ["symbolic-ref", "-q", "HEAD"], stop)?.trim() != point.branch { fail .Changed }
+    let head = tip(git, root, "HEAD", stop)?
+    if head != point.head && head != expected { fail .Changed }
+    let locked = std.sys.Fs.exists("$root/.git/index.lock") catch { _ => fail .Busy }
+    if locked {
+        if point.purpose != "commit" || !((try { read_sealed(folder, "lock")? }).ok() == .Some(lock_identity(root)?)) { fail .Busy }
+        if fingerprint(root, ".git/index")? != point.index ||
+            fingerprint(root, ".git/index.lock")? != digest_of(verified_bytes("$folder/index.candidate")?) { fail .Changed }
+        if tip(git, root, "$expected^", stop)? != point.head { fail .Changed }
+        let _ = local(git, root, ["diff", "--cached", "--quiet", "--no-ext-diff", expected.clone(), "--"],
+            stop, OUTPUT_LIMIT, true, "$folder/index.candidate")?
+        if head == expected { return .InstallIndex }
+        return .ParkIndex
+    }
+    if point.purpose == "restore" || head != expected { return .ReviewFiles }
+    let report = status(git, root, stop)?
+    if report.conflicted || report.staged { return .ReviewFiles }
+    .VerifyResult
+}
+
+/// The caller confirms the previously displayed action and quiesces other
+/// writers. Old lock bytes are parked in Git metadata if the ref never moved.
+pub fn recover_confirmed(git: str, mut state: vault.app.State, policy: Policy, folder: str, approved: Recovery, stop: std.tasks.CancelToken) -> Recovery needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    ready(state, policy)?
+    let root = state.root.clone()
+    let _ = preflight(git, root, stop, true)?
+    let fd = std.sys.Fs.open("$root/.git/config", .ReadNonBlockNoFollow) catch { _ => fail .InvalidRoot }
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { _ => fail .Busy }
+    let action = interruption(git, root, folder, stop)?
+    if action == .Complete { return .Complete }
+    if action != approved { fail .Changed }
+    if stop.is_cancelled() { fail .Cancelled }
+    match action {
+        .InstallIndex => std.sys.Fs.rename("$root/.git/index.lock", "$root/.git/index") catch { _ => fail .RecoveryRequired }
+        .ParkIndex => {
+            let destination = "$root/.git/bloodvault-${std.sys.Clock.wall().ns}.aborted"
+            if std.sys.Fs.exists(destination) catch { _ => fail .Busy } { fail .Busy }
+            std.sys.Fs.rename("$root/.git/index.lock", destination) catch { _ => fail .RecoveryRequired }
+        }
+        .VerifyResult => {}
+        _ => fail .NotApproved
+    }
+    let report = status(git, root, stop)?
+    if report.staged || report.conflicted { fail .RecoveryRequired }
+    let id = tip(git, root, "HEAD", stop)?
+    finish_point(folder, "recovered\t$id\n")?
+    state.drop_pictures()
+    state.jobs.push(.Refresh)
+    .Complete
+}

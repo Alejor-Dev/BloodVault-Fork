@@ -80,7 +80,7 @@ priv fn ancestor_repo(path: str) -> bool needs { std.sys.Fs } fails { Problem } 
 
 /// Refuse links (including metadata), nested repos, alternate object stores
 /// and unfinished Git operations before asking Git to examine any content.
-priv fn layout(root: str, stop: std.tasks.CancelToken) needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+priv fn layout(root: str, stop: std.tasks.CancelToken, recovery: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
     if !std.path.is_abs(root) { fail .InvalidRoot }
     let real = std.sys.Fs.resolve(root) catch { _ => fail .InvalidRoot }
     if real != root { fail .UnsafePath }
@@ -102,8 +102,9 @@ priv fn layout(root: str, stop: std.tasks.CancelToken) needs { std.sys.Fs, std.t
             if std.text.eq_ignore_ascii_case(entry.name, ".git") && p != ".git" { fail .Nested }
             match std.text.ascii_lower_str(p) {
                 ".git/merge_head" | ".git/rebase-merge" | ".git/rebase-apply" | ".git/sequencer" |
-                ".git/cherry_pick_head" | ".git/revert_head" | ".git/bisect_start" | ".git/index.lock" |
+                ".git/cherry_pick_head" | ".git/revert_head" | ".git/bisect_start" |
                 ".git/head.lock" | ".git/config.lock" => fail .PendingOperation
+                ".git/index.lock" => if !recovery || p != ".git/index.lock" || !(entry.kind is .File) { fail .PendingOperation }
                 ".git/info/grafts" | ".git/shallow" | ".gitmodules" | ".git/commondir" | ".git/objects/info/alternates" |
                 ".git/objects/info/http-alternates" | ".git/info/sparse-checkout" | ".git/worktrees" => fail .UnsupportedConfig
                 _ => {}
@@ -115,9 +116,9 @@ priv fn layout(root: str, stop: std.tasks.CancelToken) needs { std.sys.Fs, std.t
 
 priv struct Setting { key: str, value: str }
 
-priv fn preflight(git: str, root: str, stop: std.tasks.CancelToken) -> Vec<Setting> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+priv fn preflight(git: str, root: str, stop: std.tasks.CancelToken, recovery: bool = false) -> Vec<Setting> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
     if !std.path.is_abs(git) { fail .Unavailable }
-    layout(root, stop)?
+    layout(root, stop, recovery)?
     let config = local(git, root, ["config", "--file", ".git/config", "--no-includes", "-z", "--list"], stop, 65536, false)?
     let out: Vec<Setting> = []
     for item in config.split("\u{0}") {
