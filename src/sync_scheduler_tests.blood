@@ -88,7 +88,11 @@ test "scheduler requires an explicit scoped opt-in and invalidates uploads on po
     handle(mut g, "root", "two-way")
     assert g.schedule.mode == .TwoWay && g.input.is_empty()
     handle(mut g, "root", "attachments")
-    assert g.schedule.mode == .Off
+    assert g.request == "scope" && !g.policy.attachments && g.schedule.mode == .TwoWay
+    g.request = ""
+    g.screen = .Scope
+    handle(mut g, "root", "confirm-scope")
+    assert g.schedule.mode == .Off && g.policy.attachments
     handle(mut g, "root", "schedule")
     handle(mut g, "root", "download")
     assert g.automatic()
@@ -216,7 +220,11 @@ test "scheduler migrates manual settings safely and respects the vault operation
             let schedule = encode_schedule(s.git.schedule)
             std.sys.Fs.write("$dir/settings", std.bytes.of_str("BV6\ntrue\nfalse\nfalse\nManager\nold-pin\nnever\n$schedule"))?
             assert settings(root).schedule == s.git.schedule && settings(root).profile == Profile {}
+            std.sys.Fs.write("$dir/settings", std.bytes.of_str("BV7\ntrue\nfalse\nfalse\nManager\nold-pin\nnever\n$schedule\nDesk\nSync {device}"))?
+            assert settings(root).policy.attachments && !settings(root).policy.media && settings(root).profile.name == "Desk"
+            s.git.policy.media = true
             assert (try { store_settings(root, s.git)? }) is .Ok(_)
+            assert settings(root).policy.media
             assert settings(root).schedule == s.git.schedule
             save_root(s.git, root)?
             let lock = std.sys.Fs.open("${s.git.folder}/operation.lock", .ReadWriteCreateNoFollow)?

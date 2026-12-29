@@ -65,6 +65,8 @@ pub fn resolution_preview(git: str, state: vault.app.State, policy: Policy, revi
             }
         }
     }
+    check_transition(changes)?
+    check_attributes(git, review.root, changes, stop)?
     Resolution { review: review.clone(), changes, decisions: decisions.clone(), policy }
 }
 
@@ -107,6 +109,7 @@ priv fn resolution_tree(git: str, plan: Resolution, folder: str, stop: std.tasks
             let id = tip(git, root, "$tree:${item.path}", stop)?
             if !item.digest.starts_with("manual-") && id != item.digest { fail .Changed }
             let data = blob(git, root, id, stop)?
+            if !vault.path.is_markdown(item.path) { check_binary_checkout(git, root, tree, item.path, stop)? }
             if vault.path.is_markdown(item.path) && data.len() > vault.index.MAX_NOTE_BYTES { fail .TooLarge }
         }
     }

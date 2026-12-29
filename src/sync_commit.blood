@@ -19,7 +19,7 @@ priv fn require_identity(git: str, root: str, stop: std.tasks.CancelToken) needs
 
 priv fn validate_candidate(git: str, plan: Plan, tree: str, folder: str, stop: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
     let raw = local(git, plan.root, ["ls-tree", "-rz", "--full-tree", tree.clone()], stop, LIST_LIMIT)?
-    check_tree(raw, true)?
+    check_tree(raw, true, true)?
     let delta = differences(git, plan.root, plan.head, tree, stop)?
     if delta.len() != plan.files.len() || delta.is_empty() { fail .Changed }
     for item in plan.files {
@@ -32,6 +32,10 @@ priv fn validate_candidate(git: str, plan: Plan, tree: str, folder: str, stop: s
         let name = item.path.clone()
         // Use the same attributes as Git add, but hash the reviewed backup.
         let blob = object_id(local(git, plan.root, ["hash-object", "--path=$name", "--", "$folder/files/$name"], stop)?)?
+        if !vault.path.is_markdown(name) {
+            let raw_id = object_id(local(git, plan.root, ["hash-object", "--no-filters", "--", "$folder/files/$name"], stop)?)?
+            if raw_id != blob { fail .Attributes }
+        }
         if blob != tip(git, plan.root, "$tree:$name", stop)? { fail .Changed }
     }
 }

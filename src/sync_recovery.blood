@@ -125,7 +125,7 @@ pub fn restore_preview(git: str, state: vault.app.State, policy: Policy, folder:
 }
 
 priv fn prepare_restore(git: str, state: vault.app.State, plan: Restore, parent: str, stop: std.tasks.CancelToken) -> Point needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
-    let before = begin_point(git, state, parent, "restore", stop)?
+    let before = begin_point(git, state, parent, "restore", stop, plan.policy.media)?
     for i in 0..plan.selected.len() {
         let item = plan.selected[i].clone()
         if fingerprint(before.folder, "files/${item.path}")? != plan.previous[i] { fail .Changed }

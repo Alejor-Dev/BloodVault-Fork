@@ -1,0 +1,140 @@
+/// Obsidian metadata stays under the other client's control. Existing
+/// tracked plugins may be present but never added, changed or downloaded.
+namespace vault.sync_git
+
+priv fn obsidian_path(path: str) -> bool {
+    let key = std.text.ascii_lower_str(path)
+    key == ".obsidian" || key.starts_with(".obsidian/")
+}
+
+priv fn media_path(path: str) -> bool {
+    let key = std.text.ascii_lower_str(path)
+    for ext in [".pdf", ".mp3", ".m4a", ".ogg", ".wav", ".flac", ".webm", ".mp4", ".mov", ".mkv"] {
+        if key.ends_with(ext) { return true }
+    }
+    false
+}
+
+/// Additional cross-device constraints beyond vault.path.clean. Do not
+/// silently normalize a tracked spelling. Reject common combining accents
+/// that can alias precomposed names on another filesystem.
+priv fn portable(path: str) -> bool {
+    if path.len() > 240 || vault.path.clean(path) != .Some(path.clone()) { return false }
+    for part in path.split("/") {
+        let stem = std.text.ascii_lower_str(part.split(".")[0].trim())
+        match stem {
+            "conin$$" | "conout$$" | "com¹" | "com²" | "com³" | "lpt¹" | "lpt²" | "lpt³" => return false
+            _ => {}
+        }
+    }
+    let i: u64 = 0
+    while i < path.len() {
+        let ch = std.text.decode_char(path, i)
+        if ch.c >= 768 && ch.c <= 879 { return false }
+        i += ch.len
+    }
+    true
+}
+
+/// Reject active filters (including LFS pointers), encodings and keyword
+/// substitution. Git handles text and EOL attributes for Markdown only.
+priv fn check_attributes(git: str, root: str, files: Vec<Entry>, stop: std.tasks.CancelToken, tree: str = "") needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let args: Vec<str> = ["check-attr", "-z"]
+    if !tree.is_empty() { args.push("--source=$tree") }
+    for opt in ["filter", "working-tree-encoding", "ident", "text", "eol", "--"] { args.push(opt.clone()) }
+    let count: u64 = 0
+    for item in files {
+        if item.kind == "D" { continue }
+        args.push(item.path.clone())
+        count += 1
+    }
+    if count == 0 { return }
+    let fields = local(git, root, args, stop, LIST_LIMIT)?.split("\u{0}")
+    if fields.len() != count * 15 + 1 { fail .InvalidOutput }
+    let i: u64 = 0
+    while i + 2 < fields.len() {
+        let attr = fields[i + 1].clone()
+        let value = fields[i + 2].clone()
+        if value != "unspecified" && value != "unset" {
+            if (attr != "text" && attr != "eol") || !vault.path.is_markdown(fields[i]) { fail .Attributes }
+        }
+        i += 3
+    }
+}
+
+/// The review is local and uses the last fetched upstream. Never change
+/// enrollment or the worktree just to show the effect of a preference.
+priv fn scope_review(mut g: Panel, git: str, root: str, report: Report, stop: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let tracked = local(git, root, ["ls-files", "-z"], stop, LIST_LIMIT)?
+    let count: u64 = 0
+    for name in tracked.split("\u{0}") { if obsidian_path(name) { count += 1 } }
+    let changes: Vec<Entry> = []
+    let labels: Vec<str> = []
+    for change in report.changes {
+        let kind = if change.xy.contains("D") { "D" } else { "M" }
+        changes.push(Entry { path: change.path.clone(), kind, digest: "" })
+        labels.push("Local")
+    }
+    if report.tracking.behind > 0 {
+        let head = tip(git, root, "HEAD", stop)?
+        let target = tip(git, root, report.tracking.upstream, stop)?
+        for change in differences(git, root, head, target, stop)? {
+            changes.push(change.clone())
+            labels.push("Upstream diff")
+        }
+    }
+    for i in 0..changes.len() {
+        let item = changes[i]
+        let name = item.path.clone()
+        let title = labels[i].clone()
+        if obsidian_path(name) {
+            g.lines.push("$title   /   Protected   /   $name")
+        } else if allowed(name, item.kind, g.policy) != allowed(name, item.kind, g.proposed) {
+            let effect = if allowed(name, item.kind, g.proposed) { "Include" } else { "Exclude" }
+            g.lines.push("$title   /   $effect   /   $name")
+        }
+        if g.lines.len() > 2048 { fail .TooLarge }
+    }
+    g.detail = "Tracked .obsidian files    /    $count     ·     Comparing local changes and cached refs."
+    g.screen = .Scope
+}
+
+pub fn Policy.summary(p: Policy) -> str {
+    let kinds = "Markdown"
+    if p.attachments { kinds.push(", pictures") }
+    if p.media { kinds.push(", PDFs and media") }
+    if p.deletions { kinds.push(", reviewed deletions") }
+    kinds
+}
+
+/// Old and new trees can each be valid in isolation while a transition
+/// renames a directory or file solely by case. Stop before installing it.
+priv fn check_transition(files: Vec<Entry>) fails { Problem } {
+    let names: std.Map<str, str> = std.Map.new()
+    for file in files {
+        if !portable(file.path) { fail .NonPortable }
+        let prefix = ""
+        for part in file.path.split("/") {
+            if !prefix.is_empty() { prefix.push("/") }
+            prefix.push(part)
+            let key = std.text.lower(prefix)
+            let previous = names.get(key) catch { NotFound {} => "" }
+            if previous.is_empty() { names.insert(key.clone(), prefix.clone()) }
+            else if previous != prefix { fail .NonPortable }
+        }
+    }
+}
+
+/// With core.autocrlf or attributes, the checked-out bytes can differ
+/// from a blob even when the path looks binary. Compare before installing.
+priv fn check_binary_checkout(git: str, root: str, tree: str, path: str, stop: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let spec = "$tree:$path"
+    let id = tip(git, root, spec, stop)?
+    let cmd = command(git, root, true)
+    for arg in ["cat-file", "--filters", spec.clone()] { cmd.args.push(arg.clone()) }
+    let work = match capture_raw(cmd, stop, IMAGE_LIMIT) {
+        .Ok(bytes) => bytes.clone()
+        .Err(why) => fail why
+    }
+    if digest_of(work) != digest_of(blob(git, root, id, stop)?) { fail .Attributes }
+}

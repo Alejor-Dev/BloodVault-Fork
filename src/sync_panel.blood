@@ -3,7 +3,7 @@
 namespace vault.sync_git
 
 @derive(Copy, Eq, Show)
-pub enum Screen { Setup, Overview, Settings, Schedule, Consent, Changes, History, Versions, Conflicts, Resolution, Restore, Publish, Repair }
+pub enum Screen { Scope, Setup, Overview, Settings, Schedule, Consent, Changes, History, Versions, Conflicts, Resolution, Restore, Publish, Repair }
 
 pub struct Panel {
     pub wizard: Wizard = Wizard {}
@@ -14,6 +14,7 @@ pub struct Panel {
     pub deferred: str = ""
     pub open: bool = false
     pub screen: Screen = .Overview
+    pub proposed: Policy = Policy {}
     pub policy: Policy = Policy {}
     pub paused: bool = false
     pub auth: Auth = .Anonymous
@@ -90,7 +91,9 @@ pub fn settings(root: str) -> Panel needs { std.sys.Env, std.sys.Fs } {
     panel.folder = std.path.join(dir, "recovery")
     let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/settings", 1024) catch { _ => return panel }
     let fields = std.text.from_utf8_lossy(bytes.view_of()).split("\n")
-    let v7 = fields.len() == 10 && fields[0] == "BV7"
+    let v8 = fields.len() == 11 && fields[0] == "BV8"
+    if v8 && fields[10] != "true" && fields[10] != "false" { return panel }
+    let v7 = v8 || (fields.len() == 10 && fields[0] == "BV7")
     let current = v7 || (fields.len() == 8 && fields[0] == "BV6")
     if !current && !(fields.len() == 7 && fields[0] == "BV5") { return panel }
     for i in 1..4 { if fields[i] != "true" && fields[i] != "false" { return panel } }
@@ -109,7 +112,7 @@ pub fn settings(root: str) -> Panel needs { std.sys.Env, std.sys.Fs } {
         if !profile.valid() { return panel }
         panel.profile = profile.clone()
     }
-    panel.policy = Policy { enabled: true, attachments: fields[1] == "true", deletions: fields[2] == "true" }
+    panel.policy = Policy { enabled: true, attachments: fields[1] == "true", deletions: fields[2] == "true", media: v8 && fields[10] == "true" }
     panel.paused = fields[3] == "true"
     panel.pin = fields[5].clone()
     panel.last = fields[6].clone()
@@ -133,7 +136,7 @@ priv fn store_settings(root: str, g: Panel) needs { std.sys.Fs, std.sys.Env } fa
         .Ssh => "Ssh"
     }
     let text = if g.policy.enabled {
-        "BV7\n${g.policy.attachments}\n${g.policy.deletions}\n${g.paused}\n$auth\n${g.pin}\n${g.last}\n${encode_schedule(g.schedule)}\n${g.profile.name}\n${g.profile.pattern}"
+        "BV8\n${g.policy.attachments}\n${g.policy.deletions}\n${g.paused}\n$auth\n${g.pin}\n${g.last}\n${encode_schedule(g.schedule)}\n${g.profile.name}\n${g.profile.pattern}\n${g.policy.media}"
     } else { "off" }
     std.sys.Fs.write_atomic("$dir/settings", std.bytes.of_str(text)) catch { _ => fail .BackupFailed }
 }
@@ -148,6 +151,7 @@ pub fn Panel.count(g: Panel) -> u64 {
 }
 
 priv fn forget_preview(mut g: Panel) {
+    g.proposed = g.policy
     g.wizard = Wizard {}
     g.plan = .None
     g.review = .None
@@ -164,11 +168,15 @@ priv fn forget_preview(mut g: Panel) {
 
 pub fn message(why: Problem) -> str {
     match why {
+        .Attributes => "Review Git filters and text conversion rules for these files before syncing."
+        .ObsidianChange => "Upstream changes .obsidian. Review in Settings and reconcile outside BloodVault."
+        .NonPortable => "Review long paths, combining accents and reserved device names."
         .MissingCli => "Install GitHub CLI or enter owner/repository to continue."
         .BrowserLogin => "Browser sign-in requires Git Credential Manager and a secure keychain."
         .CheckCreation => "Check your GitHub account before retrying. Creation is unverified."
         .InvalidRoot => "Open the root of an existing Git checkout."
-        .Subdirectory | .Nested => "Open a standalone repository at its root."
+        .Subdirectory => "This vault is a subfolder. Open the Git repository root to sync."
+        .Nested => "Nested repositories are unsupported. Use a standalone checkout."
         .Unavailable => "Install Git or check the executable search path."
         .UnsupportedConfig => "This checkout uses unsupported Git settings."
         .NoUpstream | .Detached => "Check out a branch with a tracking remote."
@@ -291,11 +299,22 @@ pub fn handle(mut g: Panel, root: str, action: str) {
     if g.paused { g.screen = .Settings; return }
     if configure(mut g, root, action) { return }
     match action {
-        "attachments" | "deletions" | "auth" | "connect" | "disconnect" => {
+        "attachments" | "media" | "deletions" | "obsidian" => {
+            forget_preview(mut g)
+            if action == "attachments" { g.proposed.attachments = !g.policy.attachments }
+            if action == "media" { g.proposed.media = !g.policy.media }
+            if action == "deletions" { g.proposed.deletions = !g.policy.deletions }
+            g.screen = .Settings
+            g.request = "scope"
+            return
+        }
+        "confirm-scope" | "auth" | "connect" | "disconnect" => {
+            if action == "confirm-scope" {
+                if g.screen != .Scope || g.proposed == g.policy || g.offset + 1 < g.lines.len() { return }
+                g.policy = g.proposed
+            }
             g.schedule.mode = .Off
             g.timing = Timing {}
-            if action == "attachments" { g.policy.attachments = !g.policy.attachments }
-            if action == "deletions" { g.policy.deletions = !g.policy.deletions }
             if action == "auth" && g.auth != .Ssh { g.auth = next_auth(g.auth) }
             if action == "connect" && !g.url.is_empty() { g.pin = binding(root, g) }
             if action == "disconnect" {

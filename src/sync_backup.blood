@@ -65,7 +65,7 @@ priv fn external(root: str, parent: str) needs { std.sys.Fs } fails { Problem } 
 }
 
 priv fn eligible(name: str) -> bool {
-    allowed(name, "M", Policy { enabled: true, attachments: true })
+    allowed(name, "M", Policy { enabled: true, attachments: true, media: true })
 }
 
 priv fn add_image(mut point: Point, role: str, name: str, image: std.bytes.Bytes) needs { std.sys.Fs } fails { Problem } {
@@ -84,7 +84,7 @@ priv fn absent(mut point: Point, role: str, name: str) {
     point.files.push(CopyInfo { role: role.clone(), path: name.clone(), digest: "" })
 }
 
-priv fn begin_point(git: str, state: vault.app.State, parent: str, purpose: str, stop: std.tasks.CancelToken) -> Point needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+priv fn begin_point(git: str, state: vault.app.State, parent: str, purpose: str, stop: std.tasks.CancelToken, media: bool) -> Point needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
     let root = state.root.clone()
     if root.contains("\t") || root.contains("\n") || root.contains("\r") { fail .UnsafePath }
     external(root, parent)?
@@ -103,7 +103,7 @@ priv fn begin_point(git: str, state: vault.app.State, parent: str, purpose: str,
     let names = local(git, root, ["ls-files", "--cached", "--others", "--exclude-standard", "--deduplicate", "-z"], stop, LIST_LIMIT)?
     for name in names.split("\u{0}") {
         if stop.is_cancelled() { fail .Cancelled }
-        if !eligible(name) { continue }
+        if !eligible(name) || (!media && media_path(name)) { continue }
         let path = std.path.join(root, name)
         if !(std.sys.Fs.exists(path) catch { _ => fail .BackupFailed }) {
             absent(mut point, "files", name)
@@ -139,7 +139,7 @@ priv fn finish_point(folder: str, result: str) needs { std.sys.Fs } fails { Prob
 /// clears the dirty flag or advances Git state.
 pub fn checkpoint(git: str, state: vault.app.State, policy: Policy, parent: str, stop: std.tasks.CancelToken) -> Point needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
     if !policy.enabled { fail .Disabled }
-    let point = begin_point(git, state, parent, "checkpoint", stop)?
+    let point = begin_point(git, state, parent, "checkpoint", stop, policy.media)?
     seal_point(mut point)?
     finish_point(point.folder, "snapshot\n")?
     point.completed = true
@@ -148,7 +148,7 @@ pub fn checkpoint(git: str, state: vault.app.State, policy: Policy, parent: str,
 
 priv fn backup(git: str, state: vault.app.State, plan: Plan, parent: str, stop: std.tasks.CancelToken) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
     let action = if plan.action == .Commit { "commit" } else { "fast-forward" }
-    let point = begin_point(git, state, parent, action, stop)?
+    let point = begin_point(git, state, parent, action, stop, plan.policy.media)?
     if point.index != plan.index_digest || point.head != plan.head || point.target != plan.target { fail .Changed }
     for item in plan.files {
         if fingerprint(plan.root, item.path)? != item.digest || fingerprint(point.folder, "files/${item.path}")? != item.digest { fail .Changed }

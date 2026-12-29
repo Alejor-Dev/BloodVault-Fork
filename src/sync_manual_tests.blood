@@ -222,7 +222,7 @@ test "sync lab blocks remote settings and ignored file collisions" {
             let state = device("$root/$name")
             let before = tip(git, state.root, "HEAD", stop)?
             let result = try { preview_from(git, state, remote, policy, stop)? }
-            if name == "settings" { assert result is .Err(.Protected) }
+            if name == "settings" { assert result is .Err(.ObsidianChange) }
             else { assert result is .Err(.Conflict) }
             assert tip(git, state.root, "HEAD", stop)? == before
         }

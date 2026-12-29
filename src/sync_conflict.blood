@@ -32,7 +32,7 @@ pub struct Review {
 
 priv fn tree_ids(git: str, root: str, id: str, stop: std.tasks.CancelToken) -> std.Map<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
     let raw = local(git, root, ["ls-tree", "-rz", "--full-tree", id.clone()], stop, LIST_LIMIT)?
-    check_tree(raw, true)?
+    check_tree(raw, true, true)?
     let entries: std.Map<str, str> = std.Map.new()
     for row in raw.split("\u{0}") {
         if row.is_empty() { continue }
@@ -114,6 +114,7 @@ pub fn compare(git: str, state: vault.app.State, policy: Policy, stop: std.tasks
     paths.sort()
     let items: Vec<Comparison> = []
     for name in paths {
+        if obsidian_path(name) { fail .ObsidianChange }
         if !allowed(name, "M", policy) { fail .Protected }
         let a = original.get(name) catch { NotFound {} => "" }
         let b = ours.get(name) catch { NotFound {} => "" }
@@ -121,7 +122,7 @@ pub fn compare(git: str, state: vault.app.State, policy: Policy, stop: std.tasks
         if a == "executable" || b == "executable" || c == "executable" { fail .Protected }
         let l = left.get(name) catch { NotFound {} => "" }
         let r = right.get(name) catch { NotFound {} => "" }
-        let kind = classify(a, b, c, l, r, vault.path.is_picture(name))
+        let kind = classify(a, b, c, l, r, !vault.path.is_markdown(name))
         if edits.contains(name) { kind = .WorkingEdit }
         for other in paths {
             if other != name && std.text.lower(other) == std.text.lower(name) { kind = .CaseCollision }
@@ -148,7 +149,7 @@ priv fn blob(git: str, root: str, id: str, stop: std.tasks.CancelToken) -> std.b
 /// deferred decision can be reopened even if upstream changes afterwards.
 pub fn preserve(git: str, state: vault.app.State, policy: Policy, review: Review, parent: str, stop: std.tasks.CancelToken) -> Point needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
     if compare(git, state, policy, stop)? != review { fail .Changed }
-    let point = begin_point(git, state, parent, "conflict", stop)?
+    let point = begin_point(git, state, parent, "conflict", stop, policy.media)?
     for row in review.paths {
         for (role, id) in [("base", row.base.clone()), ("local", row.ours.clone()), ("remote", row.theirs.clone())] {
             if id.is_empty() { absent(mut point, role, row.path) }

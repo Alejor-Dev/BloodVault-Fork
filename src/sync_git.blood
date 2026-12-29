@@ -7,6 +7,7 @@ pub enum Problem {
     InvalidRoot, Subdirectory, Nested, UnsafePath, UnsupportedConfig, PendingOperation,
     Unavailable, TimedOut, Cancelled, TooLarge, InvalidOutput, Rejected { code: u8 }, Interrupted,
     Detached, NoUpstream, UnsupportedRemote, Staged, Conflict, Busy, DestinationExists,
+    ObsidianChange, Attributes, NonPortable,
     MissingBranch, AuthenticationRequired, Offline, AccessDenied, Changed, Protected, Unrelated,
     Disabled, Unsaved, Diverged, BackupFailed, RecoveryRequired, MissingIdentity, NotApproved, CorruptBackup, AmbiguousBase, MissingCli, BrowserLogin, CheckCreation
 }

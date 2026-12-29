@@ -197,7 +197,7 @@ pub fn fetch(git: str, root: str, expected_url: str, auth: Auth, stop: std.tasks
 
 /// Reject links, submodules, nonportable names and collisions before writing
 /// any tracked path. A new checkout can opt into tracked settings, never plugins.
-priv fn check_tree(raw: str, settings: bool) fails { Problem } {
+priv fn check_tree(raw: str, settings: bool, existing: bool = false) fails { Problem } {
     if !raw.is_empty() && !raw.ends_with("\u{0}") { fail .InvalidOutput }
     let names: std.Set<str> = std.Set.new()
     let dirs: std.Set<str> = std.Set.new()
@@ -207,7 +207,7 @@ priv fn check_tree(raw: str, settings: bool) fails { Problem } {
         let fields = record.split("\t")
         if fields.len() != 2 { fail .UnsafePath }
         let path = fields[1].clone()
-        if vault.path.clean(path) is .Some(same) && same == path {} else { fail .UnsafePath }
+        if !portable(path) { fail .UnsafePath }
         let key = std.text.lower(path)
         let prefix = ""
         for part in path.split("/") {
@@ -220,7 +220,7 @@ priv fn check_tree(raw: str, settings: bool) fails { Problem } {
             prefix.push(part)
         }
         if key == ".obsidian" || key.starts_with(".obsidian/") {
-            if !settings || key == ".obsidian/plugins" || key.starts_with(".obsidian/plugins/") { fail .Protected }
+            if !settings || (!existing && (key == ".obsidian/plugins" || key.starts_with(".obsidian/plugins/"))) { fail .Protected }
         }
         if !names.insert(move key) { fail .UnsafePath }
     }

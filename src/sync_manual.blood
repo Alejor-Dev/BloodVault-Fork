@@ -6,6 +6,7 @@ namespace vault.sync_git
 pub struct Policy {
     pub enabled: bool = false
     pub attachments: bool = false
+    pub media: bool = false
     pub deletions: bool = false
 }
 
@@ -80,7 +81,7 @@ priv fn allowed(path: str, kind: str, policy: Policy) -> bool {
         if vault.path.is_ignored_dir(part) || part == "plugins" || part == "cache" ||
             part == "tmp" || part == "temp" || part == "credentials" || part == "secrets" { return false }
     }
-    vault.path.is_markdown(path) || (policy.attachments && vault.path.is_picture(path))
+    vault.path.is_markdown(path) || (policy.attachments && vault.path.is_picture(path)) || (policy.media && media_path(path))
 }
 
 priv fn check_index(git: str, root: str, stop: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
@@ -128,10 +129,16 @@ priv fn snapshot_plan(git: str, root: str, remote: Endpoint, policy: Policy, sto
     let excluded: Vec<str> = []
     let action = if ahead { Action.Ahead } else { Action.Current }
     if behind {
-        if !report.changes.is_empty() { fail .Conflict }
+        // Obsidian writes workspace state even while no note is edited.
+        // Only tolerate it if no incoming change touches the same namespace.
+        for change in report.changes {
+            if !obsidian_path(change.path) { fail .Conflict }
+            excluded.push(change.path.clone())
+        }
         let tree = local(git, root, ["ls-tree", "-rz", "--full-tree", target.clone()], stop, LIST_LIMIT)?
-        check_tree(tree, true)?
+        check_tree(tree, true, true)?
         for change in differences(git, root, head, target, stop)? {
+            if obsidian_path(change.path) { fail .ObsidianChange }
             if !allowed(change.path, change.kind, policy) { fail .Protected }
             let digest = fingerprint(root, change.path)?
             if (change.kind == "A") != digest.is_empty() { fail .Conflict }
@@ -159,6 +166,9 @@ priv fn snapshot_plan(git: str, root: str, remote: Endpoint, policy: Policy, sto
         if !files.is_empty() { action = .Commit }
         else if !excluded.is_empty() && !ahead { action = .Excluded }
     }
+    check_transition(files)?
+    check_attributes(git, root, files, stop)?
+    if behind { check_attributes(git, root, files, stop, target)? }
     Plan { root: root.clone(), url: remote.url.clone(), tracking: report.tracking.clone(),
         head, target, action, files, excluded, policy,
         index_digest: fingerprint(root, ".git/index")?, config_digest: fingerprint(root, ".git/config")? }
@@ -191,6 +201,7 @@ priv fn incoming(git: str, plan: Plan, stop: std.tasks.CancelToken) needs { std.
         if size > IMAGE_LIMIT || (vault.path.is_markdown(name) && size > vault.index.MAX_NOTE_BYTES) { fail .TooLarge }
         total += size
         if total > 134217728 { fail .TooLarge }
+        if !vault.path.is_markdown(name) { check_binary_checkout(git, plan.root, plan.target, name, stop)? }
     }
 }
 
