@@ -208,7 +208,7 @@ priv fn verify_result(git: str, plan: Plan, expected: str, stop: std.tasks.Cance
     report.tracking.clone()
 }
 
-priv fn apply_from(git: str, state: vault.app.State, remote: Endpoint, policy: Policy, plan: Plan, parent: str, stop: std.tasks.CancelToken, local_only: bool = false) -> Receipt needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+priv fn apply_from(git: str, state: vault.app.State, remote: Endpoint, policy: Policy, plan: Plan, parent: str, stop: std.tasks.CancelToken, local_only: bool = false, profile: Profile = Profile {}) -> Receipt needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
     ready(state, policy)?
     if plan.root != state.root || plan.url != remote.url || policy != plan.policy { fail .Changed }
     let root = state.root.clone()
@@ -235,7 +235,7 @@ priv fn apply_from(git: str, state: vault.app.State, remote: Endpoint, policy: P
         folder = backup(git, state, plan, parent, stop)?
         if snapshot_plan(git, root, remote, policy, stop)? != plan { fail .Changed }
         if plan.action == .Commit {
-            expected = record(git, plan, remote, folder, stop)?
+            expected = record(git, plan, remote, folder, stop, profile)?
         } else {
             journal(folder, "intent", plan.target)?
             // Never merge divergent histories. This exact object was reviewed.

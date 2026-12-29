@@ -43,7 +43,7 @@ priv fn reserve_index(path: str, data: std.bytes.Bytes) needs { std.sys.Fs } fai
     std.sys.Fs.sync(fd, .Stable) catch { _ => fail .RecoveryRequired }
 }
 
-priv fn prepare_record(git: str, plan: Plan, remote: Endpoint, folder: str, stop: std.tasks.CancelToken) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+priv fn prepare_record(git: str, plan: Plan, remote: Endpoint, folder: str, stop: std.tasks.CancelToken, profile: Profile = Profile {}) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
     let root = plan.root.clone()
     let alternate = "$folder/index.candidate"
     let prior = std.sys.Fs.read_regular_bounded_nofollow("$folder/index.before", IMAGE_LIMIT) catch { _ => fail .BackupFailed }
@@ -55,7 +55,7 @@ priv fn prepare_record(git: str, plan: Plan, remote: Endpoint, folder: str, stop
     let tree = object_id(local(git, root, ["write-tree"], stop, OUTPUT_LIMIT, true, alternate)?)?
     validate_candidate(git, plan, tree, folder, stop)?
     let id = object_id(local(git, root, ["-c", "user.useConfigOnly=true", "commit-tree",
-        tree.clone(), "-p", plan.head.clone(), "-m", "BloodVault: save vault changes"], stop)?)?
+        tree.clone(), "-p", plan.head.clone(), "-m", profile.subject(std.sys.Clock.wall().ns)], stop)?)?
     if tip(git, root, "$id^", stop)? != plan.head || tip(git, root, "$id^{tree}", stop)? != tree { fail .Changed }
     let data = std.sys.Fs.read_regular_bounded_nofollow(alternate, IMAGE_LIMIT) catch { _ => fail .BackupFailed }
     if snapshot_plan(git, root, remote, plan.policy, stop)? != plan { fail .Changed }
@@ -71,9 +71,9 @@ priv fn prepare_record(git: str, plan: Plan, remote: Endpoint, folder: str, stop
     id
 }
 
-priv fn record(git: str, plan: Plan, remote: Endpoint, folder: str, stop: std.tasks.CancelToken) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+priv fn record(git: str, plan: Plan, remote: Endpoint, folder: str, stop: std.tasks.CancelToken, profile: Profile = Profile {}) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
     let root = plan.root.clone()
-    let id = prepare_record(git, plan, remote, folder, stop)?
+    let id = prepare_record(git, plan, remote, folder, stop, profile)?
     let lock = "$root/.git/index.lock"
     let _ = local(git, root, ["update-ref", "--no-deref", plan.tracking.branch.clone(), id.clone(), plan.head.clone()], stop) catch { _ => fail .RecoveryRequired }
     std.sys.Fs.rename(lock, "$root/.git/index") catch { _ => fail .RecoveryRequired }
