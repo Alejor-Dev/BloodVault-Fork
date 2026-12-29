@@ -1,4 +1,4 @@
-# Git Sync v0.3 security boundaries
+# Git Sync v0.4 security boundaries
 
 ## Consent and credentials
 
@@ -90,33 +90,20 @@ outside the vault and other Git repositories. Keep this parent outside
 any cloud sync folder. Each new private directory contains local plaintext
 and may include private paths, names and note contents. Do not publish it.
 
-* `manifest.tsv` records the action, source, UTC time in nanoseconds,
-  branch, original commit, upstream tip, index SHA-256 and each selected
-  path's status and SHA-256 or absence.
-* `files/` mirrors affected files present at backup time, including new
-  notes. A file already deleted locally has no working copy to back up.
-  Its previously committed version remains in the original commit.
-* `index.before` holds the original index. A local commit also prepares
-  `index.candidate`. The provider reads back durable writes to check the
-  saved bytes before changing the branch.
-* `result.tsv` records the verified result of a mutation. Absence of this
-  file does not prove that no change happened.
+The [recovery guide](git-sync-recovery.md) describes the manifest, journal
+and files. A checksum detects accidental corruption. Someone able to edit
+the directory could also replace its checksums. Use a trusted private
+directory with a single writer. Archives contain the same sensitive data.
 
-Review the manifest and compare SHA-256 digests before using a backup.
-Preserve the current working copy separately. Copy needed files to a new
-location for comparison and recover the desired content as a new edit.
-Do not replace the live index or discard locks without understanding
-the repository state. Branch and index updates are separate operations.
-An interruption can leave an index lock or a branch ahead of its index.
-Git fast-forward can also fail partway through updating the working tree.
-There is no automatic rollback, retention cleanup or recovery UI.
-
-The engine limits a plan to 128 selected paths, a backup to 128 MiB of
-file payload, and individual reads and index copies to 32 MiB. Incoming
-blobs are limited to 128 MiB total, 32 MiB each and 8 MiB per Markdown
-note before checkout conversion. The config lock only coordinates clients
-that honor it. A non-cooperating writer can still race the final checks.
-Use a single writer and keep sync disabled for personal data during testing.
+The engine limits each plan to 128 selected paths and each individual
+file or index copy to 32 MiB. A v0.4 point allows 512 MiB of payload,
+including the index and version copies. Command logs, temporary indexes
+and manifests are outside that payload budget. A normal fast-forward
+also limits incoming blobs to 128 MiB total and 8 MiB per Markdown note.
+The advisory lock cannot prevent a non-cooperating writer from racing the
+last filesystem check. Branch and index updates remain separate operations.
+There is no automatic rollback or recovery UI. Use synthetic data until
+platform validation and integration are complete.
 
 ## Publication
 
@@ -129,7 +116,7 @@ tag following or submodule recursion. The provider rechecks the advertised
 tip and refreshes tracking after success. A remote can still change between
 observations. An interruption can leave the result unknown.
 
-No push was executed for v0.3, including in the synthetic lab. Tests cover
+No push was executed for v0.4, including in the synthetic lab. Tests cover
 preconditions and argument construction. Server acceptance, rejection,
 credentials with write permission and post-publication verification remain
 untested. Existing ahead histories and multi-commit backlogs require

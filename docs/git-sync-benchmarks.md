@@ -128,3 +128,48 @@ not measure active backup, Git operations or network throughput.
 | 25000 | 124.497 | 120.320 | 10.719 | 10.659 | 151.5 | 151.7 |
 | 50000 | 300.063 | 273.122 | 22.604 | 21.712 | 298.2 | 298.4 |
 | 100000 | 558.917 | 518.438 | 43.088 | 44.754 | 590.0 | 590.4 |
+
+## v0.4 verification
+
+The initial full lab at `23ff7b6` passed 172 tests. The following checks
+were run after the changes at `cc26f13` using Blood 0.0.25 and Git 2.56.1
+on the same Linux toolchain.
+
+| Check | Result |
+| --- | --- |
+| Blood type check and native build | Both passed |
+| Default suite | 158 passed, 0 failed, 20 opt-in skips |
+| Full offline lab | 178 passed, 0 failed, 0 skipped |
+| Native lab with public HTTPS clone and fetch | 20 passed, 0 failed, 0 skipped |
+| Xvfb and software Vulkan with Git absent from PATH | Rendered the 100-note vault |
+
+The runs overlap. In both final lab runs the harness compared 785 protected
+paths and SHA-256 digests. All matched. In addition to the v0.3 exceptions
+the dedicated resolution clone can change its Git objects, current branch,
+index, ORIG_HEAD, related reflogs and five reviewed files. The harness
+checks the resulting deletion, manual CRLF text, both renamed paths and
+copies of the remote binary and text. Native tests verify the two parents,
+the preserved base, both tips, draft bytes and the clean final status.
+
+Tests reconstructed persisted interruption states before and after a ref
+update and halfway through a file restore. They verified rejection of a
+foreign lock, a third version, stale decisions and a corrupted draft.
+They exercised an unavailable backup destination, cancellation and
+retention with protected points. No physical power loss, actual full
+device, simultaneous hostile writer, private authentication, mobile
+client, Windows, macOS or live Obsidian session was tested. No push ran.
+
+The application binary again matched the original byte for byte. These
+paired medians use the same method as the baseline. They measure the
+inactive provider only. The variation between identical binaries does
+not estimate the cost of snapshots, conflict review or active recovery.
+
+| Notes | Index base ms | Index v0.4 ms | Search base ms | Search v0.4 ms | Peak base MiB | Peak v0.4 MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 1.231 | 1.171 | 0.010 | 0.009 | 11.9 | 11.9 |
+| 1000 | 5.658 | 5.780 | 0.209 | 0.188 | 11.9 | 11.9 |
+| 5000 | 24.663 | 24.277 | 1.499 | 1.467 | 34.6 | 35.0 |
+| 10000 | 65.668 | 54.274 | 4.025 | 3.774 | 63.4 | 64.1 |
+| 25000 | 130.744 | 121.968 | 10.921 | 10.783 | 151.3 | 151.9 |
+| 50000 | 275.068 | 279.610 | 22.850 | 22.435 | 297.9 | 298.4 |
+| 100000 | 628.058 | 630.970 | 46.527 | 46.918 | 589.9 | 590.4 |

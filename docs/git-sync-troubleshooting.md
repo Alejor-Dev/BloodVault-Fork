@@ -1,4 +1,4 @@
-# Git Sync v0.3 diagnostics
+# Git Sync v0.4 diagnostics
 
 The [lab](git-sync.md) returns typed failures. Keep local work intact and
 inspect the cause before retrying. Never paste secrets or raw Git traces
@@ -34,8 +34,11 @@ English Git diagnostics. A hidden private repository can look missing.
 | Conflict | Review uncommitted changes, ignored files at incoming paths and open tabs affected by deletions. |
 | NotApproved | Review the exact commit and branch. An existing stack of local commits is outside the publication policy. |
 | BackupFailed | Check the external folder, permissions and free space. Keep any partial backup. |
+| CorruptBackup | Leave the damaged folder intact. Inspect the unavailable list and select another verified point. |
+| AmbiguousBase | Several merge bases exist. Review the history in an independent Git client. |
 | RecoveryRequired | Stop all writers. Inspect the branch, index, working tree and [recovery point](git-sync-security.md#manual-recovery-points) before retrying. |
 
-There is no automatic rollback. After an interrupted publication, confirm the
+Use the [restart procedure](git-sync-recovery.md#restart-procedure) before
+retrying. Never remove an unknown index lock. There is no automatic rollback. After an interrupted publication, confirm the
 remote tip independently before another attempt. A network error cannot prove
 that the remote rejected the update.

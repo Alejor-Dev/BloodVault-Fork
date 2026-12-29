@@ -1,4 +1,4 @@
-# Git Sync v0.3 developer lab
+# Git Sync v0.4 developer lab
 
 The optional Blood provider can inspect a checkout, clone a confirmed
 GitHub branch into a new folder and refresh the upstream tracking ref.
@@ -17,7 +17,7 @@ Follow the [build instructions](../README.md#build) with Blood 0.0.25.
 The [Linux workflow](../.github/workflows/ports.yml) covers the native
 headers, Clang and wgpu. The lab also needs Python 3 (standard library)
 and a recent Git supporting `--no-lazy-fetch`. See the
-[verified toolchain and results](git-sync-benchmarks.md#v03-verification).
+[verified toolchain and results](git-sync-benchmarks.md#v04-verification).
 
 ```sh
 blood pkg fetch
@@ -28,7 +28,7 @@ python3 tools/sync_lab.py
 python3 tools/sync_lab.py --full
 ```
 
-The ordinary suite skips fourteen integration tests. The first Python command
+The ordinary suite skips twenty integration tests. The first Python command
 runs just those tests. The second runs the complete suite with temporary
 repositories and the verdict cache disabled. Both work offline once the
 build dependencies are installed. The harness takes no vault or credential
@@ -80,7 +80,7 @@ It does not run Obsidian or its Git plugin. Do not run another sync
 client concurrently on a shared checkout.
 
 See [security and authentication](git-sync-security.md) and
-[diagnostics](git-sync-troubleshooting.md). The new tests run
-the editor's autosave and refresh jobs on synthetic notes. Advanced
-conflict handling, automatic recovery, a sync UI, scheduling and account
-management remain outside this prototype.
+[diagnostics](git-sync-troubleshooting.md). The
+[conflict and recovery guide](git-sync-recovery.md) covers draft capture,
+three-way review, resumable restores and index repair. The editor has no
+sync controls yet. Scheduling and account management remain outside the lab.

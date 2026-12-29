@@ -1,4 +1,4 @@
-# Manual Git Sync v0.3
+# Manual Git Sync v0.4
 
 This developer API is in the native Blood namespace `vault.sync_git`.
 Only the lab invokes manual sync. The app has no menu, scheduler, plugin
@@ -15,7 +15,7 @@ stop the current operation and require inspection before retrying.
 | State or result | Allowed next step |
 | --- | --- |
 | Disabled | Explicitly enable the policy |
-| Saving | Call `request_save`, drain the normal job queue and check the result |
+| Saving | Call `protect_before_save`, drain the normal job queue and check the result |
 | Checking | Call `preview` to fetch and compare the current branch and upstream |
 | Current | Leave HEAD and the working copy unchanged |
 | Excluded | Show all excluded names and retain their edits |
@@ -81,3 +81,17 @@ exact target, fast-forward only, no autostash and protection for ignored
 paths. Both operations re-read HEAD, tracking refs, counts and file status.
 See [recovery and limitations](git-sync-security.md#manual-recovery-points)
 and [diagnostics](git-sync-troubleshooting.md).
+
+
+## Conflict and recovery entry points
+
+When `preview` stops with divergent histories, call `compare` and
+`preserve` to retain the versions for review. `resolution_preview` computes
+the effects of each decision. `resolve_confirmed` creates a local commit
+with two parents only after explicit approval. The single-parent publication
+rule still applies. No merge commit is automatically published.
+
+See the [recovery guide](git-sync-recovery.md) for the storage format,
+restart checks and procedures for drafts, interrupted batches and index
+locks. The previous `request_save` helper queues saves without creating a
+checkpoint. Use `protect_before_save` for the protected workflow.
