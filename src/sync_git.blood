@@ -105,6 +105,28 @@ pub fn version(git: str, stop: std.tasks.CancelToken) -> str needs { std.sys.Pro
     line.trim().clone()
 }
 
+/// Resolve once from a trusted application environment, never from a vault
+/// setting or a relative PATH entry. All later operations use the absolute path.
+pub struct Installation { pub executable: str, pub version: str }
+
+pub fn detect(stop: std.tasks.CancelToken) -> Installation needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let path = std.sys.Env.var_non_empty("PATH") ?? ""
+    let delim = if std.os.windows() { ";" } else { ":" }
+    let name = if std.os.windows() { "git.exe" } else { "git" }
+    for dir in path.split(delim) {
+        if stop.is_cancelled() { fail .Cancelled }
+        if !std.path.is_abs(dir) { continue }
+        let candidate = std.path.join(dir, name)
+        let exists = std.sys.Fs.exists(candidate) catch { _ => false }
+        if !exists { continue }
+        if (try { std.sys.Fs.resolve(candidate)? }).ok() is .Some(executable) {
+            let info = version(executable, stop)?
+            return Installation { executable: executable.clone(), version: info }
+        }
+    }
+    fail .Unavailable
+}
+
 priv enum Query { Refs, Counts }
 
 priv fn query(git: str, root: str, query_kind: Query, stop: std.tasks.CancelToken) -> Result<str, Problem> needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } {

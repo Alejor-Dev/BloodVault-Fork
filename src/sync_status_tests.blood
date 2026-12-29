@@ -27,7 +27,9 @@ test "sync lab detects Git, custom tracking and staged edits without touching th
         let source = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move source)
         let stop = source.token()
-        assert version(git, stop)?.starts_with("git version ")
+        let found = detect(stop)?
+        assert found.executable == git && found.version.starts_with("git version ")
+        assert (try { version("$root/missing", stop)? }) is .Err(.Unavailable)
         let b = status(git, "$root/B", stop)?
         assert b.tracking.behind == 1 && b.remote == "cloud"
         assert b.staged && !b.conflicted && b.changes.len() == 1
