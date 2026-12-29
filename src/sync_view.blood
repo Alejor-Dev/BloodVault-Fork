@@ -1,0 +1,208 @@
+/// Native Git Sync controls. All actions go through the same update path
+/// as the command palette, including confirmation and cancellation.
+namespace vault.view
+
+priv fn git_button(th: Look, mut v: ui.View<vault.app.Msg>, id: str, label: str, primary: bool = false) {
+    let font = ui.Font.sized(13.0, 0)
+    let style = if primary {
+        v.style(ui.Style { overlay: true, font, color: .Some(rgb(0xffffff)), radius: 7.0,
+            bg: .Some(rgb(th.red)), hover_bg: .Some(rgb(0xf04a4d)), pressed_bg: .Some(rgb(0xc92f32)) })
+    } else {
+        v.style(ui.Style { overlay: true, font, color: .Some(rgb(th.text)), ..press(th, 7.0, .Some(rgb(th.raised))) })
+    }
+    let w = v.measure_text(label, font) + 26.0
+    v.button_box(id, label, fixed(w), fixed(32.0), style, .Git(id.clone()))
+}
+
+priv fn git_line(mut v: ui.View<vault.app.Msg>, id: str, label: str, color: u32, size: f32 = 13.0) {
+    let face: u8 = if size > 13.0 { 2 } else { 0 }
+    let style = v.style(ui.Style { overlay: true, font: ui.Font.sized(size, face), color: .Some(rgb(color)) })
+    let shown = fit(mut v, label, 594.0, size, face)
+    v.text(id, shown, style)
+}
+
+/// Never use an ellipsis as the only description of an approved target.
+priv fn git_fits(mut v: ui.View<vault.app.Msg>, value: str) -> bool {
+    !value.contains("\n") && !value.contains("\r") && v.measure_text(value, ui.Font.sized(15.0, 2)) <= 594.0
+}
+
+priv fn git_too_long(th: Look, mut v: ui.View<vault.app.Msg>) {
+    git_line(mut v, "too-long", "A name is too long to verify here. Review it in Git before continuing.", th.link)
+}
+
+priv fn git_input(th: Look, mut v: ui.View<vault.app.Msg>, hint: str, value: str) {
+    let style = v.style(ui.Style { overlay: true, ..field_style(th) })
+    v.field("entry", hint, value, ui.FieldSpec { w: .Fill, h: fixed(32.0), style }, { move t => .GitText(t) })
+    v.on_key(.Escape, ui.Mods {}, .Escape)
+}
+
+priv fn git_row() -> ui.Box { ui.Box { w: .Fill, h: fixed(32.0), gap: 8.0, align: .Center } }
+
+priv fn git_home(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
+    let g = s.git
+    if !g.policy.enabled {
+        git_line(mut v, "intro", "Review and sync this vault with an existing GitHub checkout.", th.text, 15.0)
+        git_line(mut v, "policy", "Start with a local check. Network access requires a separate confirmation.", th.soft)
+        git_line(mut v, "defaults", "Manual sync   /   Markdown only   /   Backups before changes", th.muted)
+        git_button(th, mut v, "enable", "Enable Git Sync", true)
+        return
+    }
+    let url = if g.url.is_empty() { "Run diagnostics to check this repository." } else { g.url.clone() }
+    git_line(mut v, "url", url, th.text, 15.0)
+    if !g.branch.is_empty() { git_line(mut v, "branch", "${g.branch}    →    ${g.upstream}", th.soft) }
+    if g.paused {
+        git_line(mut v, "pause", "Sync is paused for this vault.", th.soft)
+        v.row("actions", git_row()) { mut v =>
+            git_button(th, mut v, "resume", "Resume", true)
+            git_button(th, mut v, "disable", "Disable")
+        }
+    } else if g.screen == .Settings {
+        let version = if g.version.is_empty() { "Unchecked" } else { g.version.clone() }
+        git_line(mut v, "mode", "$version   /   Manual sync   /   Markdown   /   Local recovery copies", th.soft)
+        if !git_fits(mut v, g.url) || !git_fits(mut v, "${g.branch}    →    ${g.upstream}") { git_too_long(th, mut v) }
+        v.row("preferences", git_row()) { mut v =>
+            git_button(th, mut v, "auth", g.auth_name())
+            git_button(th, mut v, "attachments", if g.policy.attachments { "Attachments on" } else { "Attachments off" })
+            git_button(th, mut v, "deletions", if g.policy.deletions { "Deletions on" } else { "Deletions off" })
+        }
+        v.row("actions", git_row()) { mut v =>
+            if g.connected(s.root) { git_button(th, mut v, "disconnect", "Disconnect") }
+            else if !g.url.is_empty() && git_fits(mut v, g.url) && git_fits(mut v, "${g.branch}    →    ${g.upstream}") {
+                git_button(th, mut v, "connect", "Confirm repository", true)
+            }
+            git_button(th, mut v, "inspect", "Diagnostics")
+            git_button(th, mut v, "pause", "Pause")
+            git_button(th, mut v, "disable", "Disable")
+        }
+    } else {
+        let last = if g.last.is_empty() { "Never" } else { g.last.clone() }
+        git_line(mut v, "counts", "Changed files    ${g.pending}    /    ${g.ahead} ahead    /    ${g.behind} behind    /    ${s.dirty_tabs()} unsaved", th.soft)
+        git_line(mut v, "time", "Last sync   $last     /     Next   Manual     /     ${g.auth_name()}", th.muted)
+        v.row("actions", git_row()) { mut v =>
+            git_button(th, mut v, "sync", "Sync now", true)
+            git_button(th, mut v, "status", "Check status")
+            git_button(th, mut v, "fetch", "Fetch")
+            git_button(th, mut v, "commit", "Local commit")
+            if g.receipt is .Some(_) { git_button(th, mut v, "push", "Push…") }
+        }
+    }
+}
+
+priv fn git_review(th: Look, g: vault.sync_git.Panel, mut v: ui.View<vault.app.Msg>) {
+    let i = g.offset
+    let count = g.count()
+    if count > 0 && g.screen != .Restore && g.screen != .Repair && g.screen != .Publish {
+        v.row("page", git_row()) { mut v =>
+            git_button(th, mut v, "prev", "Previous")
+            git_line(mut v, "index", "${i + 1} of $count", th.soft)
+            git_button(th, mut v, "next", "Next")
+        }
+    }
+    match g.screen {
+        .Changes | .Resolution => {
+            if i < g.lines.len() { git_line(mut v, "path", g.lines[i], th.text, 15.0) }
+            let included = if g.plan is .Some(plan) { plan.files.len() } else { count }
+            for j in 0..included {
+                if !git_fits(mut v, g.lines[j]) { git_too_long(th, mut v); return }
+            }
+            if g.screen == .Resolution { git_button(th, mut v, "resolve", "Confirm local merge", true) }
+            else if g.plan is .Some(plan) {
+                git_line(mut v, "counts", "${plan.files.len()} included    /    ${plan.excluded.len()} excluded    /    ${g.branch}", th.soft)
+                if plan.action == .Commit { git_button(th, mut v, "apply", "Commit locally", true) }
+                if plan.action == .FastForward { git_button(th, mut v, "apply", "Apply incoming files", true) }
+            }
+        }
+        .History => {
+            if i < count {
+                let point = g.points[i]
+                git_line(mut v, "saved", "${vault.sync_git.date(point.created)}    /    ${point.purpose}    /    ${point.branch}", th.text, 15.0)
+                git_line(mut v, "folder", point.folder, th.muted)
+            }
+            v.row("backups", git_row()) { mut v =>
+                if i < count { git_button(th, mut v, "versions", "View versions", true) }
+                git_button(th, mut v, "backup", "Create backup")
+            }
+        }
+        .Versions | .Restore => {
+            if i < g.copies.len() {
+                let file = g.copies[i]
+                git_line(mut v, "file", "${file.role}    /    ${file.path}", th.text, 15.0)
+                git_line(mut v, "digest", file.digest, th.muted)
+                if !git_fits(mut v, "${file.role}    /    ${file.path}") { git_too_long(th, mut v); return }
+                if g.screen == .Versions { git_button(th, mut v, "restore", "Review restore") }
+                else { git_button(th, mut v, "write", "Replace this file", true) }
+            } else { git_line(mut v, "empty", "No restorable files under this policy.", th.soft) }
+        }
+        .Repair => {
+            git_line(mut v, "warning", "Verify the interrupted operation and recover its Git index.", th.text)
+            git_button(th, mut v, "repair", "Confirm recovery", true)
+        }
+        .Conflicts => if i < count && i * 3 + 2 < g.samples.len() {
+            let item = g.decisions[i]
+            let choice = match item.choice {
+                .Mine => "Mine"
+                .Theirs => "Theirs"
+                .Both(_) => "Both"
+                .Manual(_) => "Manual"
+                _ => "Undecided"
+            }
+            git_line(mut v, "file", "$choice    /    ${item.path}", th.text, 15.0)
+            if !git_fits(mut v, "$choice    /    ${item.path}") { git_too_long(th, mut v); return }
+            git_line(mut v, "base", "Base       ${g.samples[i * 3]}", th.muted)
+            git_line(mut v, "local", "Local      ${g.samples[i * 3 + 1]}", th.soft)
+            git_line(mut v, "remote", "Remote   ${g.samples[i * 3 + 2]}", th.soft)
+            git_input(th, mut v, "Both requires a second path. Manual replaces the entire note with this text.", g.input)
+            v.row("choices", git_row()) { mut v =>
+                git_button(th, mut v, "mine", "Mine")
+                git_button(th, mut v, "theirs", "Theirs")
+                git_button(th, mut v, "both", "Both")
+                git_button(th, mut v, "manual", "Manual")
+                git_button(th, mut v, "review", "Review merge", true)
+            }
+        }
+        .Publish => if g.receipt is .Some(done) {
+            git_line(mut v, "repo", "${g.url}    /    ${g.upstream}", th.text)
+            if !git_fits(mut v, "${g.url}    /    ${g.upstream}") { git_too_long(th, mut v); return }
+            git_line(mut v, "id", done.head, th.text, 15.0)
+            git_input(th, mut v, "Type the full commit ID to publish this commit", g.input)
+            if g.input == done.head { git_button(th, mut v, "publish", "Confirm push to GitHub", true) }
+        }
+        _ => {}
+    }
+}
+
+priv fn git_panel(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
+    let back = scrim(mut v)
+    let g = s.git
+    let top = std.num.max(6.0, (s.h - 400.0) / 2.0)
+    v.col("git-panel", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { top }, style: back }) { mut v =>
+        let style = card(th, mut v)
+        v.col("card", ui.Box { w: fixed(644.0), h: .Hug, gap: 9.0, pad: ui.Insets.all(20.0), style }) { mut v =>
+            v.row("heading", git_row()) { mut v =>
+                let status = if g.busy { "Working" } else { g.label.clone() }
+                git_line(mut v, "title", "Git Sync", th.text, 19.0)
+                git_line(mut v, "state", status, th.link)
+                v.col("space", ui.Box { w: .Fill, h: .Fill }) { mut v => }
+                git_button(th, mut v, "close", if g.busy { "Cancel" } else { "Close" })
+            }
+            if g.busy {
+                git_line(mut v, "progress", if g.cancel { "Stopping safely…" } else { "Running ${g.request}…" }, th.soft)
+            } else {
+                if g.policy.enabled && !g.paused {
+                    v.row("navigation", git_row()) { mut v =>
+                        git_button(th, mut v, "home", "Overview", g.screen == .Overview)
+                        git_button(th, mut v, "settings", "Settings", g.screen == .Settings)
+                        git_button(th, mut v, "history", "Backups", g.screen == .History)
+                        git_button(th, mut v, "conflicts", "Conflicts", g.screen == .Conflicts)
+                    }
+                }
+                if g.screen == .Overview || g.screen == .Settings { git_home(th, s, mut v) }
+                else { git_review(th, g, mut v) }
+                if !g.detail.is_empty() { git_line(mut v, "detail", g.detail, if g.issue { th.link } else { th.soft }) }
+            }
+            v.key(.Escape, ui.Mods {}, .Escape)
+        }
+        v.on_click(.Idle)
+    }
+    v.on_click(.Escape)
+}
