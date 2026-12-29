@@ -1,0 +1,144 @@
+namespace vault.sync_git
+
+test "native panel binds approval to the vault, upstream and URL" {
+    let g = Panel { url: "https://github.com/example/notes.git", branch: "refs/heads/main", upstream: "refs/remotes/cloud/main" }
+    handle(mut g, "one", "sync")
+    assert g.request.is_empty() && !g.policy.enabled
+    g.policy.enabled = true
+    handle(mut g, "one", "connect")
+    assert g.connected("one") && !g.connected("two")
+    g.branch = "refs/heads/other"
+    assert !g.connected("one")
+    g.branch = "refs/heads/main"
+    g.url = "https://github.com/example/other.git"
+    assert !g.connected("one")
+    g.label = "Synced"
+    g.edited()
+    assert g.label == "Pending"
+    handle(mut g, "one", "pause")
+    handle(mut g, "one", "fetch")
+    assert g.paused && g.request.is_empty()
+    handle(mut g, "one", "resume")
+    assert g.request == "status"
+    handle(mut g, "one", "commit")
+    assert g.request == "status"
+    handle(mut g, "one", "close")
+    assert g.cancel && g.open
+}
+
+test "native panel drops incomplete reviews and refuses publication without a receipt" {
+    let g = Panel { policy: Policy { enabled: true }, screen: .Conflicts }
+    g.decisions.push(Decision { path: "note.md", choice: .Later })
+    handle(mut g, "one", "manual")
+    assert g.decisions[0].choice == .Later && g.request.is_empty()
+    g.input = "reviewed"
+    handle(mut g, "one", "manual")
+    assert g.decisions[0].choice == .Manual("reviewed")
+    handle(mut g, "one", "close")
+    assert !g.open && g.decisions.is_empty() && g.input.is_empty()
+    handle(mut g, "one", "push")
+    assert g.request.is_empty() && g.screen != .Publish
+}
+
+test "native panel saves only local settings and restores the selected helper" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bv-panel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path().clone()
+        let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", base.clone()), ("HOME", base.clone()), ("APPDATA", base.clone()), ("LOCALAPPDATA", base.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let root = "$base/vault"
+            let g = settings(root)
+            assert !g.policy.enabled && !g.folder.is_empty()
+            g.policy = Policy { enabled: true, attachments: true }
+            g.auth = .ManagerCore
+            g.url = "https://github.com/example/notes.git"
+            handle(mut g, root, "connect")
+            handle(mut g, root, "pause")
+            persist(mut g, root)
+            assert !g.issue
+            let loaded = settings(root)
+            assert loaded.policy.enabled && loaded.policy.attachments && !loaded.policy.deletions
+            assert loaded.paused && loaded.auth == .ManagerCore && loaded.pin == g.pin
+            assert loaded.url.is_empty() && loaded.request.is_empty()
+            assert !settings("$base/another").policy.enabled
+            handle(mut g, root, "disable")
+            persist(mut g, root)
+            assert !settings(root).policy.enabled
+        }
+    }
+}
+
+test "sync lab native panel protects drafts, reviews locally and refuses an unapproved push" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let tmp = std.r#test.TempDir.with_prefix("bv-panel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path().clone()
+        let path = "$base/device"
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let _ = clone_from(git, path, fixture_remote(root), "notes/índice", true, stop)?
+        let _ = local(git, path, ["config", "--local", "remote.origin.url", "https://github.com/example/notes.git"], stop)?
+        let _ = local(git, path, ["config", "--local", "user.name", "Lab"], stop)?
+        let _ = local(git, path, ["config", "--local", "user.email", "lab@example.invalid"], stop)?
+        let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", base.clone()), ("HOME", base.clone()), ("APPDATA", base.clone()),
+            ("LOCALAPPDATA", base.clone()), ("PATH", std.sys.Env.var("PATH") ?? "")])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let s = device(path)
+            s.git = settings(path)
+            handle(mut s.git, path, "enable")
+            s.git = execute(request(s), stop)
+            assert !s.git.issue && !s.git.url.is_empty() && !s.git.connected(path)
+            handle(mut s.git, path, "connect")
+            let name = "Home & ideas.md"
+            s.show(name, vault.disk.open(path, name)?, true, .None, false, .None)
+            s.tabs[0].buf.text = "local draft"
+            s.tabs[0].dirty = true
+            handle(mut s.git, path, "commit")
+            s.git = execute(request(s), stop)
+            assert s.git.continuation == "commit" && s.git.plan is .None
+            assert s.tabs[0].dirty && vault.disk.open(path, name)?.text != "local draft"
+            assert catalog(s.git.folder, path)?.valid.len() == 1
+            std.sys.Fs.write("$path/$name", std.bytes.of_str("local draft"))?
+            s.tabs[0].dirty = false
+            s.git.continuation = ""
+            handle(mut s.git, path, "commit")
+            s.git = execute(request(s), stop)
+            assert s.git.screen == .Changes && s.git.lines.len() == 1
+            let old = tip(git, path, "HEAD", stop)?
+            handle(mut s.git, path, "apply")
+            s.git = execute(request(s), stop)
+            assert s.git.receipt is .Some(_) && tip(git, path, "HEAD", stop)? != old
+            handle(mut s.git, path, "push")
+            assert s.git.screen == .Publish && s.git.request.is_empty()
+            s.git.input = old.clone()
+            handle(mut s.git, path, "publish")
+            s.git = execute(request(s), stop)
+            assert s.git.issue && s.git.detail == message(.NotApproved)
+            assert tip(git, path, "@{upstream}", stop)? == old
+        }
+    }
+}
+
+test "native worker receives only named environment values and handles missing Git" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fake = std.sys.EnvMap.from([("GIT_DIR", "/unexpected"), ("PRIVATE_TOKEN", "example"), ("XDG_CONFIG_HOME", "/prefs")])?
+        provide { std.sys.Env.Fixed(move fake) } {
+            let filtered = worker_env()
+            assert filtered.get("GIT_DIR").is_none() && filtered.get("PRIVATE_TOKEN").is_none()
+            assert filtered.get("XDG_CONFIG_HOME") == .Some("/prefs")
+            provide { std.sys.Env.Fixed(move filtered) } {
+                let s = device("/fake")
+                handle(mut s.git, s.root, "enable")
+                let source = std.tasks.CancelSource.new()
+                defer std.tasks.CancelSource.close(move source)
+                let result = execute(request(s), source.token())
+                assert result.issue && result.detail == message(.Unavailable)
+                assert !result.busy && result.request.is_empty()
+            }
+        }
+    }
+}

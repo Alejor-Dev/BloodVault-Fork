@@ -422,3 +422,49 @@ test "the keys for today's note and for templates work from the window" {
         assert d.s.tabs[d.s.active].buf.text == "- [ ] pack\n- [ ] leave"
     }
 }
+
+test "Git Sync indicator, shortcut and palette respect the modal and opt-in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = open(tmp.path())?
+        click(mut d, 59.0, 786.0)
+        assert d.s.git.open && !d.s.git.policy.enabled
+        press(mut d, .Char('w'), CTRL)
+        assert d.s.tabs.len() == 1
+        press(mut d, .Escape)
+        assert !d.s.git.open
+        d.s.light = true
+        press(mut d, .Char('s'), ui.Mods { cmd: true, opt: true })
+        assert d.s.git.open && d.s.git.request.is_empty()
+        press(mut d, .Escape)
+        press(mut d, .Char('p'), CTRL)
+        write(mut d, "Git Sync")
+        assert d.s.actions.len() == 12
+        assert d.s.actions[0].hint == "Ctrl+Alt+S"
+        write(mut d, " settings")
+        press(mut d, .Enter)
+        assert d.s.palette is .None && d.s.git.open && d.s.git.screen == .Settings
+        assert d.s.jobs.is_empty() && d.s.git.request.is_empty()
+    }
+}
+
+test "Git changes refresh the index and clean tabs while retaining dirty text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = open(tmp.path())?
+        let rev = d.s.ix_rev
+        put(tmp.path(), "Home.md", "after update")?
+        d.s.git.affected = ["Home.md"]
+        vault.work.refresh_git(mut d.s)
+        assert d.s.tabs[0].buf.text == "after update" && d.s.ix_rev > rev
+        d.s.tabs[0].dirty = true
+        put(tmp.path(), "Home.md", "external edit")?
+        put(tmp.path(), "Added.md", "new")?
+        d.s.git.affected = ["Home.md", "Added.md"]
+        vault.work.refresh_git(mut d.s)
+        assert d.s.ix.find_path("Added.md").is_some()
+        assert d.s.tabs[0].dirty && d.s.tabs[0].buf.text == "after update"
+    }
+}
