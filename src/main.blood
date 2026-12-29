@@ -26,7 +26,51 @@ priv fn shell(s: vault.app.State, mut sh: ui.app.Shell<Win, vault.app.Msg>) {
     sh.on_change { info => .Window { w: info.w, h: info.h } }
 }
 
-priv fn window(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, vault.plugins.Js } {
+/// Service window events while a single scoped task owns the Git operation.
+/// The modal overlay gates other commands until the worker has returned.
+priv fn git_turn(mut r: ui.app.Runner<Win, vault.app.Msg>, mut s: vault.app.State) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost } {
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    let token = source.token()
+    let input = vault.sync_git.request(s)
+    let replies = std.sync.Channel.new<vault.sync_git.Panel>(1)
+    s.git.busy = true
+    r.invalidate_all()
+    r.wake_now()
+    r.set_idle_wait_ms(75)
+    let env = vault.sync_git.worker_env()
+    scope {
+        let worker = fork {
+            provide { std.sys.Env.Fixed(env.clone()) } { let _ = replies.try_send(vault.sync_git.execute(input, token)) }
+        }
+        while replies.len() == 0 {
+            if s.git.cancel { source.cancel() }
+            if !r.next(mut s, shell, { _, st, mut v => vault.view.draw(st, mut v) }, vault.app.update) {
+                source.cancel()
+                s.git.closing = true
+                break
+            }
+        }
+        std.tasks.Task.join_ok(move worker)
+    }
+    let closing = s.git.closing
+    let cancelled = s.git.cancel
+    let result = replies.try_recv()
+    std.sync.Channel.release(move replies)
+    match move result {
+        .Ok(g) => s.git = move g
+        .Err(_) => vault.sync_git.problem(mut s.git, .Interrupted)
+    }
+    if cancelled && !s.git.continuation.is_empty() { vault.sync_git.problem(mut s.git, .Cancelled) }
+    if closing {
+        s.git.open = false
+        s.git.continuation = ""
+        s.autosave()
+        s.jobs.push(.Quit)
+    }
+}
+
+priv fn window(root: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, vault.plugins.Js } {
     let r = ui.app.Runner.open<Win, vault.app.Msg>()
     r.font(vault.page.ITALIC, "SegoeUI-Italic")
     r.font(vault.page.BOLD_ITALIC, "SegoeUI-BoldItalic")
@@ -52,11 +96,11 @@ priv fn window(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, 
         if host == 0 { continue }
         let dirty = false
         // Leaving the window writes what is pending. Coming back reads what others changed.
-        if r.window(.Main) is .Some(info) && info.focused != focused {
+        if !s.git.open && r.window(.Main) is .Some(info) && info.focused != focused {
             focused = info.focused
             if !focused { s.autosave() } else if !s.root.is_empty() { s.jobs.push(.Refresh) }
         }
-        if quiet.due(s.unsaved_mark(), clock.elapsed_ns() / 1000000) { s.autosave() }
+        if !s.git.open && quiet.due(s.unsaved_mark(), clock.elapsed_ns() / 1000000) { s.autosave() }
         provide { vault.page.Metrics.Host(host) } {
             if !ready {
                 ready = true
@@ -65,10 +109,24 @@ priv fn window(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, 
                 dirty = true
             }
             if vault.work.run(mut s, host) { dirty = true }
+            vault.sync_git.persist(mut s.git, s.root)
+            if !s.git.request.is_empty() && !s.done {
+                git_turn(mut r, mut s)
+                if s.git.refresh { vault.work.refresh_git(mut s) }
+                if !s.git.continuation.is_empty() {
+                    let next = std.mem.replace(mut s.git.continuation, "")
+                    s.autosave()
+                    let _ = vault.work.run(mut s, host)
+                    if s.dirty_tabs() != 0 { vault.sync_git.problem(mut s.git, .Unsaved) }
+                    else { s.git.request = next }
+                }
+                vault.sync_git.persist(mut s.git, s.root)
+                dirty = true
+            }
             if s.sync(mut fonts) { dirty = true }
         }
         // Text gets the I-beam and links the hand. A dialog or a list over them takes the arrow.
-        let shape: u8 = if s.palette is .Some(_) || !(s.dialog is .None) { vault.app.ARROW } else { s.pointer }
+        let shape: u8 = if s.git.open || s.palette is .Some(_) || !(s.dialog is .None) { vault.app.ARROW } else { s.pointer }
         if shape != shown || shape != vault.app.ARROW {
             let cursor: ui.PointerCursor = if shape == vault.app.IBEAM { .Text } else if shape == vault.app.HAND { .Pointer } else { .Default }
             let _ = ui.WindowHost.set_cursor(host, cursor.raw())

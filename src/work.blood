@@ -267,6 +267,7 @@ priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64) needs { 
         .Create { path, text } => match vault.disk.create(s.root, path, text) {
             .Done(stamp) => {
                 s.dialog = .None
+                s.git.edited()
                 learn(mut s, path, text)
                 let d = vault.disk.Doc { text: text.clone(), stamp }
                 s.show(path, d, false, .None, true, .Some(.Write))
@@ -291,6 +292,7 @@ priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64) needs { 
         .Insert(path) => if clock(mut s) is .Some(now) { s.insert_template(path, now) }
         .Trash(path) => {
             if vault.disk.trash(s.root, path) is .Some(why) { s.say("Not deleted: $why", true); return }
+            s.git.edited()
             s.forget(path)
             s.say("Moved ${vault.path.stem(path)} to ${vault.disk.TRASH}")
         }
@@ -375,6 +377,7 @@ priv fn load(mut s: vault.app.State, root: str) needs { std.sys.Fs, std.sys.Env,
     s.loaded(root, got)
     find_plugins(mut s)
     if !known {
+        s.git = vault.sync_git.settings(root)
         remember(root)
         if s.tabs.is_empty() { restore(mut s, kept(root)) }
     }
@@ -384,7 +387,7 @@ priv fn load(mut s: vault.app.State, root: str) needs { std.sys.Fs, std.sys.Env,
 /// Open notes nobody has touched follow the disk. Edited ones keep their text.
 priv fn follow_disk(mut s: vault.app.State) needs { std.sys.Fs } {
     for i in 0..s.tabs.len() {
-        if s.tabs[i].dirty { continue }
+        if s.tabs[i].dirty || s.tabs[i].held { continue }
         let d = vault.disk.open(s.root, s.tabs[i].path) catch { std.sys.IoError { .. } => continue }
         if d.stamp != s.tabs[i].stamp { s.tabs[i].take(d) }
     }
@@ -430,6 +433,7 @@ priv fn save(mut s: vault.app.State, path: str, force: bool, auto: bool) -> bool
     let d = vault.disk.Doc { text: text.clone(), crlf: s.tabs[i].crlf, bom: s.tabs[i].bom, read_only: s.tabs[i].read_only, stamp: s.tabs[i].stamp }
     match vault.disk.save(s.root, path, d, force) {
         .Done(stamp) => {
+            s.git.edited()
             s.tabs[i].stamp = stamp
             s.tabs[i].saved = text.clone()
             s.tabs[i].touch()
@@ -467,7 +471,7 @@ priv fn tick(mut s: vault.app.State, path: str, line: u32, expect: str) needs { 
         let text = "${d.text[0..at + 1]}$mark${d.text[at + 2..d.text.len()]}"
         let next = vault.disk.Doc { text: text.clone(), crlf: d.crlf, bom: d.bom, read_only: false, stamp: d.stamp }
         match vault.disk.save(s.root, path, next) {
-            .Done(_) => learn(mut s, path, text)
+            .Done(_) => { s.git.edited(); learn(mut s, path, text) }
             .Conflict => s.say("${vault.path.stem(path)} changed on disk. Try again", true)
             .Failed(why) => s.say("Not saved: $why", true)
         }
@@ -505,6 +509,7 @@ priv fn rename(mut s: vault.app.State, from: str, to: str) needs { std.sys.Fs } 
         if count > 0 { edits.push((path.clone(), text, count)) }
     }
     if vault.disk.rename(s.root, from, to) is .Some(why) { s.name_error(why); return }
+    s.git.edited()
     let own = s.ix.notes[id.to_u64()].text.clone()
     s.ix.drop(from)
     s.ix.put(to, move own)
@@ -563,4 +568,27 @@ priv fn search(mut s: vault.app.State) needs { std.sys.Clock } {
     let found = vault.search.run(s.ix, raw)
     s.search_ms = .Some(t.elapsed_ns().to_f64() / 1.0e6)
     s.results = move found
+}
+
+/// Small note updates use the same indexing path as a save. Structural
+/// changes and recovery with unknown paths need a full directory refresh.
+pub fn refresh_git(mut s: vault.app.State) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let paths = std.mem.replace(mut s.git.affected, [])
+    s.git.refresh = false
+    let full = paths.is_empty() || paths.len() > 16
+    for path in paths {
+        if !vault.path.is_markdown(path) || s.ix.find_path(path).is_none() { full = true; break }
+        if !(std.sys.Fs.exists(std.path.join(s.root, path)) catch { _ => false }) { full = true; break }
+    }
+    if full {
+        s.drop_pictures()
+        refresh(mut s)
+        follow_disk(mut s)
+        return
+    }
+    for path in paths {
+        let doc = vault.disk.open(s.root, path) catch { _ => { refresh(mut s); return } }
+        learn(mut s, path, doc.text)
+        if s.tab_of(path) is .Some(i) && !s.tabs[i].dirty && !s.tabs[i].held { s.tabs[i].take(move doc) }
+    }
 }

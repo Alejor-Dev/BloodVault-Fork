@@ -28,6 +28,28 @@ priv fn github(url: str, auth: Auth) -> Endpoint fails { Problem } {
     Endpoint { url: url.clone(), protocol: if ssh { "ssh" } else { "https" }, auth }
 }
 
+priv fn transport_vars() -> Vec<str> {
+    ["SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "GIT_SSL_CAINFO"]
+}
+
+priv fn helper_vars() -> Vec<str> {
+    ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "SSH_AUTH_SOCK"]
+}
+
+/// Read the process environment on the window thread. The worker also
+/// needs the platform config directory for settings and recovery points.
+pub fn worker_env() -> std.sys.EnvMap needs { std.sys.Env } {
+    let keys = transport_vars()
+    for name in helper_vars() { keys.push(name.clone()) }
+    keys.push("PATH")
+    keys.push("XDG_CONFIG_HOME")
+    let pairs: Vec<(str, str)> = []
+    for name in keys {
+        if std.sys.Env.var_non_empty(name) is .Some(value) { pairs.push((name.clone(), value.clone())) }
+    }
+    std.sys.EnvMap.from(pairs) catch { _ => std.sys.EnvMap.empty() }
+}
+
 priv fn transport(git: str, root: str, remote: Endpoint, args: Vec<str>, stop: std.tasks.CancelToken, repo: bool) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
     if !std.path.is_abs(git) { fail .Unavailable }
     let cmd = command(git, root, repo)
@@ -42,11 +64,11 @@ priv fn transport(git: str, root: str, remote: Endpoint, args: Vec<str>, stop: s
     let path = std.sys.Env.var("PATH") ?? ""
     for dir in path.split(delim) { if std.path.is_abs(dir) { paths.push(dir.clone()) } }
     env.push("PATH=${std.text.join(paths, delim)}")
-    for key in ["SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "GIT_SSL_CAINFO"] {
+    for key in transport_vars() {
         if std.sys.Env.var_non_empty(key) is .Some(value) { env.push("$key=$value") }
     }
     if remote.auth != .Anonymous {
-        for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "SSH_AUTH_SOCK"] {
+        for key in helper_vars() {
             if std.sys.Env.var_non_empty(key) is .Some(value) { env.push("$key=$value") }
         }
     }

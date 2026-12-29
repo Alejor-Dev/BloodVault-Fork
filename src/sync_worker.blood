@@ -1,0 +1,260 @@
+/// The worker receives paths and unsaved text only. No UI handles, plugins,
+/// parsed notes, layout caches or vault-wide index cross the task boundary.
+namespace vault.sync_git
+
+pub struct BufferCopy { path: str, text: str, dirty: bool, held: bool, bom: bool, crlf: bool }
+pub struct Request { root: str, panel: Panel, tabs: Vec<BufferCopy> }
+
+pub fn request(state: vault.app.State) -> Request {
+    let tabs: Vec<BufferCopy> = []
+    for tab in state.tabs {
+        tabs.push(BufferCopy { path: tab.path.clone(), text: if tab.dirty || tab.held { tab.buf.text.clone() } else { "" },
+            dirty: tab.dirty, held: tab.held, bom: tab.bom, crlf: tab.crlf })
+    }
+    Request { root: state.root.clone(), panel: state.git.clone(), tabs }
+}
+
+pub fn date(ns: i64) -> str {
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns })
+    if stamp.len() < 16 { return stamp }
+    "${stamp[0..10]} ${stamp[11..16]} UTC"
+}
+
+priv fn describe_status(mut g: Panel, report: Report, root: str) {
+    g.branch = report.tracking.branch.clone()
+    g.upstream = report.tracking.upstream.clone()
+    g.url = report.github_url.clone() ?? ""
+    if g.url.starts_with("git@") || g.url.starts_with("ssh://") { g.auth = .Ssh }
+    else if g.auth == .Ssh { g.auth = .Anonymous }
+    g.ahead = report.tracking.ahead
+    g.behind = report.tracking.behind
+    g.pending = report.changes.len()
+    g.label = if report.conflicted || (g.ahead > 0 && g.behind > 0) { "Conflict" }
+        else if g.pending > 0 || g.ahead > 0 || g.behind > 0 { "Pending" }
+        else { "Clean" }
+    if !g.connected(root) { g.receipt = .None; g.last = "" }
+    if report.staged { g.detail = "Staged files are protected. Review them in Git first." }
+}
+
+priv fn save_root(g: Panel, root: str) needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    if g.folder.is_empty() || g.folder != std.path.join(storage(root), "recovery") { fail .BackupFailed }
+    std.sys.Fs.make_dir_all(g.folder) catch { _ => fail .BackupFailed }
+    external(root, g.folder)?
+}
+
+priv fn sample(folder: str, role: str, name: str, id: str) -> str needs { std.sys.Fs } {
+    if id.is_empty() { return "Absent" }
+    if !vault.path.is_markdown(name) { return "Binary blob ${id[0..10]}" }
+    let data = checked_text("$folder/$role/$name") catch { _ => return "View original in the recovery folder" }
+    let end = std.text.floor_char_boundary(data, std.num.min(data.len(), 280))
+    data[0..end].clone().replace("\r", "").replace("\n", "  /  ")
+}
+
+priv fn operate(mut g: Panel, mut state: vault.app.State, stop: std.tasks.CancelToken) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let action = g.request.clone()
+    let root = state.root.clone()
+    let policy = g.policy
+    if !policy.enabled || g.paused { fail .Disabled }
+    g.detail = ""
+    g.issue = false
+    let found = detect(stop)?
+    g.version = found.version.clone()
+    let git = found.executable.clone()
+    if action == "history" {
+        save_root(g, root)?
+        let list = catalog(g.folder, root)?
+        g.points = list.valid.clone()
+        g.screen = .History
+        g.detail = "${g.points.len()} recovery points   /   ${list.unavailable.len()} unavailable"
+        return
+    }
+    if action == "versions" {
+        if g.offset >= g.points.len() { fail .Changed }
+        g.point = g.offset
+        let saved = reopen(g.points[g.point].folder, root)?
+        g.repair = interruption(git, root, saved.folder, stop)?
+        g.copies.clear()
+        for item in saved.files {
+            if !item.digest.is_empty() && allowed(item.path, "M", policy) { g.copies.push(item.clone()) }
+        }
+        g.offset = 0
+        g.screen = match g.repair {
+            .InstallIndex | .ParkIndex | .VerifyResult => .Repair
+            _ => .Versions
+        }
+        g.detail = "${saved.purpose}   /   ${date(saved.created)}   /   ${g.repair}".replace("Recovery.", "")
+        return
+    }
+    if action == "repair" {
+        if g.screen != .Repair || g.point >= g.points.len() { fail .NotApproved }
+        let _ = recover_confirmed(git, mut state, policy, g.points[g.point].folder, g.repair, stop)?
+        g.refresh = true
+        g.screen = .Overview
+        g.detail = "Recovery verified. Review the current files."
+    }
+    let report = status(git, root, stop)?
+    describe_status(mut g, report, root)
+    if action == "inspect" || action == "status" || action == "repair" {
+        if g.detail.is_empty() {
+            g.detail = if g.url.is_empty() { "Local checks only. No supported GitHub URL on this branch." }
+                else if !g.connected(root) { "Review the GitHub destination in Settings before fetching." }
+                else { "Local status checked. Fetch to update remote counts." }
+        }
+        return
+    }
+    if action == "backup" {
+        save_root(g, root)?
+        let point = checkpoint(git, state, policy, g.folder, stop)?
+        g.detail = "Snapshot verified   /   ${point.files.len()} entries   /   ${date(point.created)}"
+        return
+    }
+    if action == "restore" {
+        if g.screen != .Versions || g.offset >= g.copies.len() || g.point >= g.points.len() { fail .NotApproved }
+        let item = g.copies[g.offset].clone()
+        g.restore = .Some(restore_preview(git, state, policy, g.points[g.point].folder, [item.clone()], stop)?)
+        g.screen = .Restore
+        g.detail = "A fresh backup will be taken before replacing this file."
+        return
+    }
+    if action == "write" {
+        let .Some(plan) = g.restore else { fail .NotApproved }
+        let _ = restore_confirmed(git, mut state, policy, plan, g.folder, stop)?
+        g.refresh = true
+        for item in plan.selected { g.affected.push(item.path.clone()) }
+        g.detail = "Restored as a working edit. Git history is unchanged."
+    } else if action == "conflicts" {
+        let review = compare(git, state, policy, stop)?
+        if review.paths.is_empty() { g.detail = "There are no versions to compare."; return }
+        save_root(g, root)?
+        let point = preserve(git, state, policy, review, g.folder, stop)?
+        for row in review.paths {
+            g.decisions.push(Decision { path: row.path.clone(), choice: .Later })
+            g.samples.push(sample(point.folder, "base", row.path, row.base))
+            g.samples.push(sample(point.folder, "local", row.path, row.ours))
+            g.samples.push(sample(point.folder, "remote", row.path, row.theirs))
+        }
+        g.review = .Some(review.clone())
+        g.screen = .Conflicts
+        g.detail = if review.dirty { "Copies saved. Reconcile working edits before merging." }
+            else { "Excerpts only. Full versions are preserved in Backups." }
+        return
+    } else if action == "review" {
+        let .Some(review) = g.review else { fail .NotApproved }
+        let plan = resolution_preview(git, state, policy, review, g.decisions, stop)?
+        for item in plan.changes { g.lines.push("${item.kind}   ${item.path}") }
+        g.resolution = .Some(plan.clone())
+        g.offset = 0
+        g.screen = .Resolution
+        g.detail = "Confirm a local merge with both parents. Nothing is published."
+        return
+    } else if action == "resolve" {
+        let .Some(plan) = g.resolution else { fail .NotApproved }
+        let _ = resolve_confirmed(git, mut state, policy, plan, g.folder, stop)?
+        for item in plan.changes { g.affected.push(item.path.clone()) }
+        g.detail = "Resolution saved locally. Both parents are retained."
+        g.refresh = true
+        g.receipt = .None
+    } else {
+        if !g.connected(root) { g.screen = .Settings; fail .UnsupportedRemote }
+        let remote = github(g.url, g.auth)?
+        if action == "fetch" {
+            let now = fetch(git, root, g.url, g.auth, stop)?
+            describe_status(mut g, now, root)
+            g.detail = "Fetched the upstream. No working files changed."
+            if g.label == "Clean" { g.label = "Synced"; g.last = date(std.sys.Clock.wall().ns); g.persist = true }
+            return
+        }
+        if action == "sync" || action == "commit" {
+            save_root(g, root)?
+            if state.dirty_tabs() != 0 {
+                let _ = protect_before_save(git, mut state, policy, g.folder, stop)?
+                if state.jobs.is_empty() { fail .Unsaved }
+                g.continuation = action.clone()
+                return
+            }
+            ready(state, policy)?
+            g.local_only = action == "commit"
+            let plan = if g.local_only { snapshot_plan(git, root, remote, policy, stop)? }
+                else { preview(git, state, g.url, g.auth, policy, stop)? }
+            if g.local_only && plan.action != .Commit { g.detail = "No eligible changes for a local commit."; return }
+            for entry in plan.files { g.lines.push("${entry.kind}   ${entry.path}") }
+            for name in plan.excluded { g.lines.push("Excluded   $name") }
+            g.behind = plan.tracking.behind
+            g.ahead = plan.tracking.ahead
+            g.detail = match plan.action {
+                .Current => "Nothing to apply. This branch is up to date."
+                .Excluded => "All changes are outside the selected policy."
+                .Ahead => "Local commits are ahead. No automatic publication."
+                .Commit => "Review the selected files before creating a local commit."
+                .FastForward => "Review incoming changes before advancing this branch."
+            }
+            if plan.action == .Current { g.label = "Synced"; g.last = date(std.sys.Clock.wall().ns); g.persist = true }
+            else { g.label = "Pending" }
+            g.plan = .Some(plan.clone())
+            g.screen = .Changes
+            return
+        }
+        if action == "apply" {
+            let .Some(plan) = g.plan else { fail .NotApproved }
+            if plan.action != .Commit && plan.action != .FastForward { fail .NotApproved }
+            let done = apply_from(git, state, remote, policy, plan, g.folder, stop, g.local_only)?
+            g.refresh = done.action == .FastForward
+            if g.refresh { for item in plan.files { g.affected.push(item.path.clone()) } }
+            if done.action == .Commit {
+                g.receipt = if done.tracking.ahead == 1 { .Some(done.clone()) } else { .None }
+                g.detail = "Commit saved locally. Nothing has been published."
+            } else {
+                g.receipt = .None
+                g.detail = "Updated the working copy. A recovery point is available."
+                g.last = date(done.finished_ns)
+                g.persist = true
+            }
+        } else if action == "publish" {
+            let .Some(done) = g.receipt else { fail .NotApproved }
+            if g.screen != .Publish || g.input != done.head { fail .NotApproved }
+            let _ = publish_confirmed(git, state, policy, g.url, g.auth, done, g.input, stop)?
+            g.last = date(std.sys.Clock.wall().ns)
+            g.persist = true
+            g.receipt = .None
+            g.detail = "The remote commit was verified."
+        } else { fail .NotApproved }
+    }
+    forget_preview(mut g)
+    g.screen = .Overview
+    let current = status(git, root, stop)?
+    describe_status(mut g, current, root)
+    if g.label == "Clean" && (action == "apply" || action == "publish") { g.label = "Synced" }
+}
+
+pub fn execute(input: Request, stop: std.tasks.CancelToken) -> Panel needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let state = vault.app.State.new()
+    state.root = input.root.clone()
+    for tab in input.tabs {
+        state.show(tab.path, vault.disk.Doc { text: tab.text.clone(), bom: tab.bom, crlf: tab.crlf }, true, .None, false, .None)
+        state.tabs[state.active].dirty = tab.dirty
+        state.tabs[state.active].held = tab.held
+    }
+    let g = input.panel.clone()
+    operate(mut g, mut state, stop) catch {
+        why => {
+            // A cancelled writer may have changed some files already.
+            if g.request == "write" || g.request == "repair" || g.request == "resolve" || g.request == "apply" {
+                g.refresh = true
+                g.affected.clear()
+                forget_preview(mut g)
+                g.screen = .Overview
+            }
+            problem(mut g, why)
+        }
+    }
+    g.busy = false
+    g.request = ""
+    g.cancel = false
+    g
+}
+
+pub fn persist(mut g: Panel, root: str) needs { std.sys.Env, std.sys.Fs } {
+    if !g.persist { return }
+    g.persist = false
+    store_settings(root, g) catch { _ => { g.issue = true; g.detail = "Could not save these preferences outside the vault." } }
+}

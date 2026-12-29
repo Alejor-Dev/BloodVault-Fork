@@ -208,7 +208,7 @@ priv fn verify_result(git: str, plan: Plan, expected: str, stop: std.tasks.Cance
     report.tracking.clone()
 }
 
-priv fn apply_from(git: str, state: vault.app.State, remote: Endpoint, policy: Policy, plan: Plan, parent: str, stop: std.tasks.CancelToken) -> Receipt needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+priv fn apply_from(git: str, state: vault.app.State, remote: Endpoint, policy: Policy, plan: Plan, parent: str, stop: std.tasks.CancelToken, local_only: bool = false) -> Receipt needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
     ready(state, policy)?
     if plan.root != state.root || plan.url != remote.url || policy != plan.policy { fail .Changed }
     let root = state.root.clone()
@@ -216,7 +216,11 @@ priv fn apply_from(git: str, state: vault.app.State, remote: Endpoint, policy: P
     let fd = std.sys.Fs.open("$root/.git/config", .ReadNonBlockNoFollow) catch { _ => fail .InvalidRoot }
     defer std.sys.close_quiet(move fd)
     std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { _ => fail .Busy }
-    let _ = fetch_locked(git, root, remote, stop)?
+    if local_only {
+        if plan.action != .Commit { fail .NotApproved }
+    } else {
+        let _ = fetch_locked(git, root, remote, stop)?
+    }
     if snapshot_plan(git, root, remote, policy, stop)? != plan { fail .Changed }
     let folder = ""
     let expected = plan.head.clone()
