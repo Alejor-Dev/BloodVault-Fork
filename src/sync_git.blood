@@ -8,7 +8,7 @@ pub enum Problem {
     Unavailable, TimedOut, Cancelled, TooLarge, InvalidOutput, Rejected { code: u8 }, Interrupted,
     Detached, NoUpstream, UnsupportedRemote, Staged, Conflict, Busy, DestinationExists,
     MissingBranch, AuthenticationRequired, Offline, AccessDenied, Changed, Protected, Unrelated,
-    Disabled, Unsaved, Diverged, BackupFailed, RecoveryRequired, MissingIdentity, NotApproved
+    Disabled, Unsaved, Diverged, BackupFailed, RecoveryRequired, MissingIdentity, NotApproved, CorruptBackup, AmbiguousBase
 }
 
 @derive(Eq, Show)
@@ -29,6 +29,15 @@ priv fn failure(kind: std.sys.IoKind) -> Problem {
 /// Local queries discard stderr. Only quiet transport commands combine
 /// streams for error classification. Never forward raw diagnostics.
 priv fn capture(cmd: std.sys.Command, stop: std.tasks.CancelToken, limit: u64 = OUTPUT_LIMIT, network: bool = false) -> Result<str, Problem> needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
+    let data = match capture_raw(cmd, stop, limit, network) {
+        .Ok(bytes) => bytes.clone()
+        .Err(why) => return .Err(why)
+    }
+    if !std.bytes.is_valid_utf8(data.view_of()) { return .Err(.InvalidOutput) }
+    .Ok(std.text.from_utf8_lossy(data.view_of()))
+}
+
+priv fn capture_raw(cmd: std.sys.Command, stop: std.tasks.CancelToken, limit: u64 = OUTPUT_LIMIT, network: bool = false) -> Result<std.bytes.Bytes, Problem> needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
     if stop.is_cancelled() { return .Err(.Cancelled) }
     let clock = std.time.Timer.start()
     let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: if network { .MergeStdout } else { .Null }, own_group: true, reset_sigpipe: true }
@@ -61,8 +70,7 @@ priv fn capture(cmd: std.sys.Command, stop: std.tasks.CancelToken, limit: u64 = 
             return .Err(.Rejected(code))
         }
     } else { return .Err(.Interrupted) }
-    if !std.bytes.is_valid_utf8(data.view_of()) { return .Err(.InvalidOutput) }
-    .Ok(std.text.from_utf8_lossy(data.view_of()))
+    .Ok(move data)
 }
 
 priv fn transport_error(code: u8, message: str) -> Problem {

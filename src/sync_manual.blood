@@ -216,7 +216,7 @@ priv fn apply_from(git: str, state: vault.app.State, remote: Endpoint, policy: P
             }
             incoming(git, plan, stop)?
         }
-        folder = backup(plan, parent, stop)?
+        folder = backup(git, state, plan, parent, stop)?
         if snapshot_plan(git, root, remote, policy, stop)? != plan { fail .Changed }
         if plan.action == .Commit {
             expected = record(git, plan, remote, folder, stop)?
@@ -231,7 +231,7 @@ priv fn apply_from(git: str, state: vault.app.State, remote: Endpoint, policy: P
     let now = std.sys.Clock.wall().ns
     if !folder.is_empty() {
         let result = "utc_ns\t$now\nhead\t$expected\nahead\t${tracking.ahead}\nbehind\t${tracking.behind}\n"
-        store_verified("$folder/result.tsv", std.bytes.Bytes.from_vec(std.bytes.of_str(result))) catch { _ => fail .RecoveryRequired }
+        finish_point(folder, result) catch { _ => fail .RecoveryRequired }
     }
     Receipt { action: plan.action, head: expected, tracking, backup: folder, finished_ns: now, approved: plan.clone() }
 }

@@ -66,13 +66,13 @@ test "sync lab verifies external recovery bytes and refuses stale previews" {
         std.sys.Fs.write("$path/New.md", std.bytes.of_str("changed"))?
         let plan = preview_from(git, state, remote, policy, stop)?
         assert plan.action == .Commit && plan.files.len() == 1 && plan.excluded.len() == 2
-        assert (try { backup(plan, path, stop)? }) is .Err(.UnsafePath)
-        let folder = backup(plan, tmp.path(), stop)?
+        assert (try { backup(git, state, plan, path, stop)? }) is .Err(.UnsafePath)
+        let folder = backup(git, state, plan, tmp.path(), stop)?
         assert fingerprint(folder, "files/New.md")? == plan.files[0].digest
         assert std.sys.Fs.exists("$folder/manifest.tsv")?
         assert !std.sys.Fs.exists("$folder/files/.obsidian")?
         std.sys.Fs.write("$path/New.md", std.bytes.of_str("edited during preview"))?
-        assert (try { backup(plan, tmp.path(), stop)? }) is .Err(.Changed)
+        assert (try { backup(git, state, plan, tmp.path(), stop)? }) is .Err(.Changed)
     }
 }
 

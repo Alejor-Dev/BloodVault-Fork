@@ -1,0 +1,53 @@
+namespace vault.sync_git
+
+priv fn version_of(point: Point, role: str, name: str) -> CopyInfo fails { Problem } {
+    for item in point.files { if item.role == role && item.path == name { return item.clone() } }
+    fail .CorruptBackup
+}
+
+test "sync lab reopens a held buffer and restores selected binary and text copies without changing Git" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "draft")
+        let _ = clone_from(git, path, fixture_remote(root), "notes/índice", true, stop)?
+        let policy = Policy { enabled: true, attachments: true }
+        let editor = device(path)
+        let name = "Home & ideas.md"
+        editor.show(name, vault.disk.open(path, name)?, true, .None, false, .None)
+        editor.tabs[0].buf.replace(0, 0, "unsaved\n")
+        editor.tabs[0].touch()
+        editor.tabs[0].held = true
+        std.sys.Fs.write("$path/extra.md", std.bytes.of_str("not committed"))?
+        std.sys.Fs.write("$path/image.png", std.sys.Fs.read("$path/image.bin")?)?
+        let point = checkpoint(git, editor, policy, tmp.path(), stop)?
+        assert editor.tabs[0].dirty && editor.tabs[0].held
+        assert fingerprint(path, name)? == fingerprint(point.folder, "files/$name")?
+        assert checked_text("${point.folder}/drafts/$name")?.starts_with("unsaved\r\n")
+        let points = history(tmp.path(), path)?
+        assert points.len() == 1 && points[0] == point
+        let draft = version_of(points[0], "drafts", name)?
+        let image = version_of(points[0], "files", "image.png")?
+        assert version_of(points[0], "files", "extra.md")?.digest == fingerprint(path, "extra.md")?
+        assert (try { restore_preview(git, editor, policy, point.folder, [draft.clone()], stop)? }) is .Err(.Unsaved)
+        let reopened = device(path)
+        std.sys.Fs.write("$path/image.png", std.bytes.of_str("replaced"))?
+        let first = restore_preview(git, reopened, policy, point.folder, [draft.clone()], stop)?
+        std.sys.Fs.write("$path/$name", std.bytes.of_str("late\n"))?
+        assert (try { restore_confirmed(git, mut reopened, policy, first, tmp.path(), stop)? }) is .Err(.Changed)
+        let plan = restore_preview(git, reopened, policy, point.folder, [draft.clone(), image.clone()], stop)?
+        let undo = restore_confirmed(git, mut reopened, policy, plan, tmp.path(), stop)?
+        assert checked_text("$undo/files/$name")? == "late\n" && checked_text("$undo/files/image.png")? == "replaced"
+        assert fingerprint(path, name)? == draft.digest && fingerprint(path, "image.png")? == image.digest
+        assert tip(git, path, "HEAD", stop)? == point.head
+        assert history(tmp.path(), path)?.len() == 2
+        std.sys.Fs.write("${point.folder}/drafts/$name", std.bytes.of_str("corrupt"))?
+        assert (try { reopen(point.folder, path)? }) is .Err(.CorruptBackup)
+        assert fingerprint(path, name)? == draft.digest
+    }
+}

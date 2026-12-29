@@ -1,0 +1,162 @@
+/// Reopen and validate points without a Git process or a network connection.
+namespace vault.sync_git
+
+priv fn checked_text(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let bytes = verified_bytes(path)?
+    if !std.bytes.is_valid_utf8(bytes.view_of()) { fail .CorruptBackup }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn read_sealed(folder: str, key: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let data = verified_bytes("$folder/$key.tsv")?
+    if digest_of(data) != checked_text("$folder/$key.sha256")? || !std.bytes.is_valid_utf8(data.view_of()) { fail .CorruptBackup }
+    std.text.from_utf8_lossy(data.view_of())
+}
+
+pub fn reopen(folder: str, root: str) -> Point needs { std.sys.Fs } fails { Problem } {
+    if !std.path.is_abs(folder) || !std.path.is_abs(root) { fail .UnsafePath }
+    external(root, folder)?
+    let text = read_sealed(folder, "manifest")?
+    let rows = text.split("\n")
+    if !text.ends_with("\n") || rows.len() < 2 || rows.len() > 100002 { fail .CorruptBackup }
+    let h = rows[0].split("\t")
+    if h.len() != 9 || h[0] != "BV4" || h[3] != root || !h[4].starts_with("refs/heads/") { fail .CorruptBackup }
+    let created = std.num.parse_i64(h[2]) catch { _ => fail .CorruptBackup }
+    if !folder.ends_with("/bloodvault-$created") && !folder.ends_with("\\bloodvault-$created") { fail .CorruptBackup }
+    let index = verified_bytes("$folder/index.before")?
+    if digest_of(index) != h[7] { fail .CorruptBackup }
+    let point = Point { folder: folder.clone(), root: root.clone(), branch: h[4].clone(),
+        head: object_id(h[5])?, target: object_id(h[6])?, purpose: h[1].clone(), created,
+        index: h[7].clone(), config: h[8].clone(), files: [], size: index.len(), seal: checked_text("$folder/manifest.sha256")? }
+    let names: std.Set<str> = std.Set.new()
+    for i in 1..rows.len() - 1 {
+        let fields = rows[i].split("\t")
+        if fields.len() != 3 || !eligible(fields[2]) { fail .CorruptBackup }
+        let role = fields[0].clone()
+        match role {
+            "files" | "drafts" | "base" | "local" | "remote" => {}
+            _ => fail .CorruptBackup
+        }
+        let name = fields[2].clone()
+        if !names.insert("$role/$name") { fail .CorruptBackup }
+        if !fields[1].is_empty() {
+            let bytes = verified_bytes("$folder/$role/$name")?
+            if digest_of(bytes) != fields[1] { fail .CorruptBackup }
+            point.size += bytes.len()
+            if point.size > 536870912 { fail .TooLarge }
+        }
+        point.files.push(CopyInfo { role, path: name, digest: fields[1].clone() })
+    }
+    if std.sys.Fs.exists("$folder/result.sha256") catch { _ => fail .CorruptBackup } {
+        let _ = read_sealed(folder, "result")?
+        point.completed = true
+    }
+    point
+}
+
+/// Incomplete points with a sealed manifest are valid recovery sources.
+/// Unsealed directories are left untouched for independent inspection.
+pub fn history(parent: str, root: str) -> Vec<Point> needs { std.sys.Fs } fails { Problem } {
+    external(root, parent)?
+    let entries = std.sys.Fs.list(parent) catch { _ => fail .BackupFailed }
+    let paths: Vec<str> = []
+    for entry in entries {
+        if entry.kind is .Dir && entry.name.starts_with("bloodvault-") {
+            let folder = std.path.join(parent, entry.name)
+            if std.sys.Fs.exists("$folder/manifest.sha256") catch { _ => fail .CorruptBackup } {
+                paths.push(move folder)
+            }
+        }
+    }
+    paths.sort()
+    paths.reverse()
+    let points: Vec<Point> = []
+    for folder in paths {
+        let header = read_sealed(folder, "manifest")?.split("\n")[0].split("\t")
+        if header.len() == 9 && header[3] == root { points.push(reopen(folder, root)?) }
+    }
+    points
+}
+
+@derive(Eq)
+pub struct Restore {
+    pub source: str
+    pub root: str
+    pub head: str
+    pub selected: Vec<CopyInfo>
+    pub previous: Vec<str>
+    seal: str
+    branch: str
+    policy: Policy
+}
+
+/// Select entire sets or individual files by the role and path in the manifest.
+/// Absence is informational and cannot be used as permission to delete.
+pub fn restore_preview(git: str, state: vault.app.State, policy: Policy, folder: str, selected: Vec<CopyInfo>, stop: std.tasks.CancelToken) -> Restore needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    ready(state, policy)?
+    let root = state.root.clone()
+    let report = status(git, root, stop)?
+    if report.conflicted || report.staged { fail .Conflict }
+    let point = reopen(folder, root)?
+    if point.branch != report.tracking.branch { fail .Changed }
+    if selected.is_empty() || selected.len() > 128 { fail .NotApproved }
+    let previous: Vec<str> = []
+    let names: std.Set<str> = std.Set.new()
+    for item in selected {
+        if !allowed(item.path, "M", policy) || !names.insert(std.text.lower(item.path)) { fail .Protected }
+        let present = false
+        for file in point.files { if file == item && !file.digest.is_empty() { present = true; break } }
+        if !present { fail .NotApproved }
+        previous.push(fingerprint(root, item.path)?)
+    }
+    Restore { source: folder.clone(), root: root.clone(), head: tip(git, root, "HEAD", stop)?, selected: selected.clone(),
+        previous, seal: point.seal.clone(), branch: point.branch.clone(), policy }
+}
+
+pub fn restore_confirmed(git: str, mut state: vault.app.State, policy: Policy, plan: Restore, parent: str, stop: std.tasks.CancelToken) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    ready(state, policy)?
+    let root = state.root.clone()
+    if root != plan.root || policy != plan.policy { fail .Changed }
+    let _ = preflight(git, root, stop)?
+    let fd = std.sys.Fs.open("$root/.git/config", .ReadNonBlockNoFollow) catch { _ => fail .InvalidRoot }
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { _ => fail .Busy }
+    if restore_preview(git, state, policy, plan.source, plan.selected, stop)? != plan { fail .Changed }
+    let before = begin_point(git, state, parent, "restore", stop)?
+    for i in 0..plan.selected.len() {
+        let item = plan.selected[i].clone()
+        if fingerprint(before.folder, "files/${item.path}")? != plan.previous[i] { fail .Changed }
+        if plan.previous[i].is_empty() {
+            let recorded = false
+            for file in before.files { if file.path == item.path { recorded = true } }
+            if !recorded { absent(mut before, "files", item.path) }
+        }
+    }
+    seal_point(mut before)?
+    if restore_preview(git, state, policy, plan.source, plan.selected, stop)? != plan { fail .Changed }
+    for i in 0..plan.selected.len() {
+        if stop.is_cancelled() { fail .RecoveryRequired }
+        let item = plan.selected[i].clone()
+        let name = item.path.clone()
+        let bytes = verified_bytes("${plan.source}/${item.role}/$name")?
+        if digest_of(bytes) != item.digest || fingerprint(root, name)? != plan.previous[i] { fail .RecoveryRequired }
+        let path = std.path.join(root, name)
+        let dir = std.path.parent(path) catch { _ => fail .UnsafePath }
+        std.sys.Fs.make_dir_all(dir) catch { _ => fail .RecoveryRequired }
+        if (std.sys.Fs.resolve(dir) catch { _ => fail .UnsafePath }) != dir { fail .UnsafePath }
+        if plan.previous[i].is_empty() {
+            let out = std.sys.Fs.open(path, .CreateNew) catch { _ => fail .RecoveryRequired }
+            defer std.sys.close_quiet(move out)
+            std.sys.Fs.write_all(out, bytes.view_of()) catch { _ => fail .RecoveryRequired }
+            std.sys.Fs.sync(out, .Stable) catch { _ => fail .RecoveryRequired }
+        } else {
+            store_verified(path, bytes) catch { _ => fail .RecoveryRequired }
+        }
+        if fingerprint(root, name)? != item.digest { fail .RecoveryRequired }
+    }
+    if tip(git, root, "HEAD", stop)? != plan.head || fingerprint(root, ".git/index")? != before.index { fail .RecoveryRequired }
+    finish_point(before.folder, "restored\t${plan.seal}\n")?
+    state.drop_pictures()
+    state.jobs.push(.Refresh)
+    before.folder.clone()
+}
