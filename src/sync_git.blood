@@ -1,0 +1,116 @@
+/// Experimental, local-only Git probe. Only called by the synthetic sync lab.
+/// Tracking refs are cached observations, never permission to modify a vault.
+namespace vault.sync_git
+
+@derive(Copy, Eq, Show)
+pub enum Problem { InvalidRoot, Unavailable, TimedOut, Cancelled, TooLarge, InvalidOutput, Rejected { code: u8 }, Interrupted }
+
+@derive(Eq, Show)
+pub struct Tracking {
+    pub branch: str
+    pub upstream: str
+    pub ahead: u64
+    pub behind: u64
+}
+
+priv const OUTPUT_LIMIT: u64 = 16384
+priv const BUDGET_NS: u64 = 5000000000
+
+priv fn failure(kind: std.sys.IoKind) -> Problem {
+    if kind is .TimedOut { .TimedOut } else if kind is .NotFound { .Unavailable } else { .Interrupted }
+}
+
+/// Use one bounded byte stream. Discard stderr at the source, since it may
+/// contain repository URLs, credentials or paths and is never protocol data.
+priv fn capture(cmd: std.sys.Command, stop: std.tasks.CancelToken) -> Result<str, Problem> needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
+    if stop.is_cancelled() { return .Err(.Cancelled) }
+    let clock = std.time.Timer.start()
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { kind, .. } => return .Err(failure(kind)) }
+    let data = std.bytes.Bytes.new()
+    let eof = false
+    loop {
+        if stop.is_cancelled() { child.abort(); return .Err(.Cancelled) }
+        let elapsed = clock.elapsed_ns()
+        if elapsed >= cmd.timeout_ns { child.abort(); return .Err(.TimedOut) }
+        let slice = std.num.min(cmd.timeout_ns - elapsed, 50000000)
+        if eof {
+            let done = child.wait_within(slice) catch {
+                std.sys.IoError { kind, .. } => { child.abort(); return .Err(failure(kind)) }
+            }
+            if done.is_some() { break }
+            continue
+        }
+        let n = child.read_stdout_within(mut data, slice) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue
+            std.sys.IoError { kind, .. } => { child.abort(); return .Err(failure(kind)) }
+        }
+        if data.len() > OUTPUT_LIMIT { child.abort(); return .Err(.TooLarge) }
+        eof = n == 0
+    }
+    let status = child.close_exit() catch { std.sys.IoError { kind, .. } => return .Err(failure(kind)) }
+    if status is .Code(code) {
+        if code != 0 { return .Err(.Rejected(code)) }
+    } else { return .Err(.Interrupted) }
+    if !std.bytes.is_valid_utf8(data.view_of()) { return .Err(.InvalidOutput) }
+    .Ok(std.text.from_utf8_lossy(data.view_of()))
+}
+
+priv enum Query { Refs, Counts }
+
+priv fn query(git: str, root: str, query_kind: Query, stop: std.tasks.CancelToken) -> Result<str, Problem> needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
+    let cmd = std.sys.command(git)
+    cmd.cwd = root.clone()
+    cmd.env = .Some(["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=", "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=", "LC_ALL=C"])
+    cmd.timeout_ns = BUDGET_NS
+    cmd.args = ["--no-pager", "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects", "--git-dir=.git", "--work-tree=."]
+    if query_kind is .Refs {
+        for a in ["rev-parse", "--symbolic-full-name", "HEAD", "@{upstream}"] { cmd.args.push(a.clone()) }
+    } else {
+        for a in ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"] { cmd.args.push(a.clone()) }
+    }
+    capture(cmd, stop)
+}
+
+priv fn pair(text: str, sep: str) -> Option<(str, str)> {
+    if !text.ends_with("\n") { return .None }
+    let line = text[0..text.len() - 1].clone()
+    let parts = line.split(sep)
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return .None }
+    .Some((parts[0].clone(), parts[1].clone()))
+}
+
+priv fn valid_ref(name: str, prefix: str) -> bool {
+    if !name.starts_with(prefix) || name.len() == prefix.len() { return false }
+    for i in 0..name.len() { if name.byte(i) <= 32 || name.byte(i) == 127 { return false } }
+    true
+}
+
+priv fn parse(refs: str, counts: str) -> Result<Tracking, Problem> {
+    let .Some((branch, upstream)) = pair(refs, "\n") else { return .Err(.InvalidOutput) }
+    if !valid_ref(branch, "refs/heads/") || !valid_ref(upstream, "refs/remotes/") { return .Err(.InvalidOutput) }
+    let .Some((left, right)) = pair(counts, "\t") else { return .Err(.InvalidOutput) }
+    let ahead = std.num.parse_u64(left) catch { _ => return .Err(.InvalidOutput) }
+    let behind = std.num.parse_u64(right) catch { _ => return .Err(.InvalidOutput) }
+    if "$ahead\t$behind\n" != counts { return .Err(.InvalidOutput) }
+    .Ok(Tracking { branch, upstream, ahead, behind })
+}
+
+/// The lab supplies a trusted absolute executable and a disposable, ordinary
+/// checkout. Refuse subdirectories, gitfiles and linked .git directories.
+pub fn inspect(git: str, root: str, stop: std.tasks.CancelToken) -> Result<Tracking, Problem> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
+    if !std.path.is_abs(git) { return .Err(.Unavailable) }
+    if !std.path.is_abs(root) { return .Err(.InvalidRoot) }
+    let dir = std.sys.Fs.lstat(root) catch { _ => return .Err(.InvalidRoot) }
+    if !(dir.kind is .Dir) { return .Err(.InvalidRoot) }
+    let meta = std.sys.Fs.lstat(std.path.join(root, ".git")) catch { _ => return .Err(.InvalidRoot) }
+    if !(meta.kind is .Dir) { return .Err(.InvalidRoot) }
+    let refs = match query(git, root, .Refs, stop) {
+        .Ok(text) => text.clone()
+        .Err(why) => return .Err(why)
+    }
+    match query(git, root, .Counts, stop) {
+        .Ok(counts) => parse(refs, counts)
+        .Err(why) => .Err(why)
+    }
+}
