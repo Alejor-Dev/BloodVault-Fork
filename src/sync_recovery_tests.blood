@@ -134,3 +134,40 @@ test "sync lab retention pins unresolved conflicts and archives older verified s
         assert (try { archive_confirmed(plan, archive)? }) is .Err(.Changed)
     }
 }
+
+test "sync lab resumes a partial batch and rejects an intervening third version" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "partial")
+        let _ = clone_from(git, path, fixture_remote(root), "notes/índice", true, stop)?
+        let policy = Policy { enabled: true }
+        let state = device(path)
+        std.sys.Fs.write("$path/A.md", std.bytes.of_str("one"))?
+        std.sys.Fs.write("$path/B.md", std.bytes.of_str("two"))?
+        let saved = checkpoint(git, state, policy, tmp.path(), stop)?
+        std.sys.Fs.write("$path/A.md", std.bytes.of_str("previous A"))?
+        std.sys.Fs.write("$path/B.md", std.bytes.of_str("previous B"))?
+        let copies: Vec<CopyInfo> = [version_of(saved, "files", "A.md")?, version_of(saved, "files", "B.md")?]
+        let plan = restore_preview(git, state, policy, saved.folder, copies, stop)?
+        let before = prepare_restore(git, state, plan, tmp.path(), stop)?
+        store_verified("$path/A.md", verified_bytes("${saved.folder}/files/A.md")?)?
+        let restarted = device(path)
+        assert interruption(git, path, before.folder, stop)? == .ReviewFiles
+        let pending = resume_preview(git, restarted, policy, before.folder, saved.folder, stop)?
+        assert pending.finished.len() == 1 && pending.remaining is .Some(rest) && rest.selected.len() == 1
+        std.sys.Fs.write("$path/B.md", std.bytes.of_str("third version"))?
+        assert (try { resume_confirmed(git, mut restarted, policy, pending, tmp.path(), stop)? }) is .Err(.Changed)
+        assert checked_text("$path/B.md")? == "third version"
+        std.sys.Fs.write("$path/B.md", std.bytes.of_str("previous B"))?
+        resume_confirmed(git, mut restarted, policy, pending, tmp.path(), stop)?
+        assert checked_text("$path/A.md")? == "one" && checked_text("$path/B.md")? == "two"
+        assert checked_text("${before.folder}/files/B.md")? == "previous B"
+        assert interruption(git, path, before.folder, stop)? == .Complete
+    }
+}

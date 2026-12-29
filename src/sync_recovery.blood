@@ -124,15 +124,7 @@ pub fn restore_preview(git: str, state: vault.app.State, policy: Policy, folder:
         previous, seal: point.seal.clone(), branch: point.branch.clone(), policy }
 }
 
-pub fn restore_confirmed(git: str, mut state: vault.app.State, policy: Policy, plan: Restore, parent: str, stop: std.tasks.CancelToken) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
-    ready(state, policy)?
-    let root = state.root.clone()
-    if root != plan.root || policy != plan.policy { fail .Changed }
-    let _ = preflight(git, root, stop)?
-    let fd = std.sys.Fs.open("$root/.git/config", .ReadNonBlockNoFollow) catch { _ => fail .InvalidRoot }
-    defer std.sys.close_quiet(move fd)
-    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { _ => fail .Busy }
-    if restore_preview(git, state, policy, plan.source, plan.selected, stop)? != plan { fail .Changed }
+priv fn prepare_restore(git: str, state: vault.app.State, plan: Restore, parent: str, stop: std.tasks.CancelToken) -> Point needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
     let before = begin_point(git, state, parent, "restore", stop)?
     for i in 0..plan.selected.len() {
         let item = plan.selected[i].clone()
@@ -144,7 +136,26 @@ pub fn restore_confirmed(git: str, mut state: vault.app.State, policy: Policy, p
         }
     }
     seal_point(mut before)?
+    let batch = "${plan.seal}\n"
+    for i in 0..plan.selected.len() {
+        let item = plan.selected[i].clone()
+        batch.push("${item.role}\t${item.path}\t${plan.previous[i]}\t${item.digest}\n")
+    }
+    journal(before.folder, "batch", batch)?
     journal(before.folder, "intent", plan.head)?
+    before
+}
+
+pub fn restore_confirmed(git: str, mut state: vault.app.State, policy: Policy, plan: Restore, parent: str, stop: std.tasks.CancelToken) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    ready(state, policy)?
+    let root = state.root.clone()
+    if root != plan.root || policy != plan.policy { fail .Changed }
+    let _ = preflight(git, root, stop)?
+    let fd = std.sys.Fs.open("$root/.git/config", .ReadNonBlockNoFollow) catch { _ => fail .InvalidRoot }
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { _ => fail .Busy }
+    if restore_preview(git, state, policy, plan.source, plan.selected, stop)? != plan { fail .Changed }
+    let before = prepare_restore(git, state, plan, parent, stop)?
     if restore_preview(git, state, policy, plan.source, plan.selected, stop)? != plan { fail .Changed }
     for i in 0..plan.selected.len() {
         if stop.is_cancelled() { fail .RecoveryRequired }
@@ -171,4 +182,54 @@ pub fn restore_confirmed(git: str, mut state: vault.app.State, policy: Policy, p
     state.drop_pictures()
     state.jobs.push(.Refresh)
     before.folder.clone()
+}
+
+@derive(Eq)
+pub struct Resume {
+    pub pending: str
+    pub source: str
+    pub remaining: Option<Restore>
+    pub finished: Vec<CopyInfo>
+    seal: str
+}
+
+/// After a partial batch, each destination must still have either the
+/// original bytes or the approved bytes. A third version stops recovery.
+pub fn resume_preview(git: str, state: vault.app.State, policy: Policy, pending: str, source: str, stop: std.tasks.CancelToken) -> Resume needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    ready(state, policy)?
+    let point = reopen(pending, state.root)?
+    let saved = reopen(source, state.root)?
+    if point.completed || point.purpose != "restore" { fail .NotApproved }
+    let report = status(git, state.root, stop)?
+    if report.staged || report.conflicted || point.branch != report.tracking.branch ||
+        tip(git, state.root, "HEAD", stop)? != point.head || fingerprint(state.root, ".git/index")? != point.index ||
+        read_sealed(pending, "intent")? != point.head { fail .Changed }
+    let rows = read_sealed(pending, "batch")?.split("\n")
+    if rows.len() < 3 || rows.len() > 130 || rows[0] != saved.seal || !rows[rows.len() - 1].is_empty() { fail .CorruptBackup }
+    let todo: Vec<CopyInfo> = []
+    let finished: Vec<CopyInfo> = []
+    for i in 1..rows.len() - 1 {
+        let cols = rows[i].split("\t")
+        if cols.len() != 4 || !allowed(cols[1], "M", policy) || cols[3].is_empty() { fail .CorruptBackup }
+        let item = CopyInfo { role: cols[0].clone(), path: cols[1].clone(), digest: cols[3].clone() }
+        let current = fingerprint(state.root, item.path)?
+        if current == item.digest { finished.push(item.clone()) }
+        else if current == cols[2] { todo.push(item.clone()) }
+        else { fail .Changed }
+    }
+    let remaining = if todo.is_empty() { Option<Restore>.None } else {
+        Option.Some(restore_preview(git, state, policy, source, todo, stop)?)
+    }
+    Resume { pending: pending.clone(), source: source.clone(), remaining, finished, seal: point.seal.clone() }
+}
+
+pub fn resume_confirmed(git: str, mut state: vault.app.State, policy: Policy, plan: Resume, parent: str, stop: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    if resume_preview(git, state, policy, plan.pending, plan.source, stop)? != plan { fail .Changed }
+    if plan.remaining is .Some(rest) {
+        let _ = restore_confirmed(git, mut state, policy, rest, parent, stop)?
+    }
+    for item in plan.finished {
+        if fingerprint(state.root, item.path)? != item.digest { fail .RecoveryRequired }
+    }
+    finish_point(plan.pending, "resumed\t${plan.seal}\n")?
 }
