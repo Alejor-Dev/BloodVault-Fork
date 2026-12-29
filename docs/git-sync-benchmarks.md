@@ -173,3 +173,52 @@ not estimate the cost of snapshots, conflict review or active recovery.
 | 25000 | 130.744 | 121.968 | 10.921 | 10.783 | 151.3 | 151.9 |
 | 50000 | 275.068 | 279.610 | 22.850 | 22.435 | 297.9 | 298.4 |
 | 100000 | 628.058 | 630.970 | 46.527 | 46.918 | 589.9 | 590.4 |
+
+## v0.5 verification
+
+The native integration was checked on Linux x86-64 with Blood 0.0.25,
+Clang 19 and Git 2.56.1. The previous full lab passed 178 tests before
+these changes. The check and native build both passed.
+
+| Run | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: |
+| Default suite | 164 | 0 | 21 |
+| Full offline lab | 185 | 0 | 0 |
+| Native lab with anonymous public HTTPS clone and fetch | 21 | 0 | 0 |
+
+The suites overlap. Both lab runs rechecked all 785 protected files.
+New tests cover the native status button, shortcut and palette, modal
+input, pause, vault binding, preference round trips, environment filtering,
+missing Git, a draft checkpoint, offline commit review, refusal of a
+mismatched publication ID and tab/index refresh. No push ran.
+
+Xvfb and software Vulkan rendered the generated 100-note vault without
+Git on PATH. In separate disposable checkouts, simulated keyboard and mouse
+events opened settings and the palette, reviewed and created one local
+commit, then restored an externally changed file. The restored bytes matched
+and the history stayed at two commits. A separate editor test typed into
+an open note, started local review before idle save and verified the saved
+draft and previous bytes separately. HEAD stayed unchanged at preview.
+
+The application now links the provider. The binary grew from 5,465,808 to
+5,949,136 bytes. These are paired median CLI measurements with the provider
+inactive, one warm-up and eight measured runs per build, alternating order.
+They exclude window rendering, live Git, recovery copies and active sync.
+
+| Notes | Index base ms | Index v0.5 ms | Search base ms | Search v0.5 ms | Peak base MiB | Peak v0.5 MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 1.145 | 1.127 | 0.009 | 0.010 | 11.875 | 11.875 |
+| 1000 | 5.162 | 5.627 | 0.223 | 0.271 | 11.875 | 12.273 |
+| 5000 | 25.067 | 25.923 | 1.517 | 1.497 | 34.428 | 35.523 |
+| 10000 | 54.497 | 51.597 | 3.783 | 3.897 | 63.385 | 64.641 |
+| 25000 | 148.473 | 128.042 | 11.480 | 10.773 | 151.227 | 152.279 |
+| 50000 | 283.107 | 319.987 | 23.485 | 23.131 | 297.877 | 299.031 |
+| 100000 | 635.754 | 590.554 | 46.503 | 46.988 | 589.777 | 590.861 |
+
+At 50,000 notes a separate repeat with 16 measured runs per build
+produced index medians of 297.305 ms and 298.974 ms, respectively.
+The larger initial difference did not recur at the same scale. Results
+vary with the host. They do not establish a performance guarantee.
+
+Private credentials, remote writes, live Obsidian interaction, Windows
+and macOS remain unverified. The native panel and storage are experimental.

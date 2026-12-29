@@ -1,15 +1,51 @@
-# Git Sync v0.4 developer lab
+# Git Sync v0.5
 
-The optional Blood provider can inspect a checkout, clone a confirmed
-GitHub branch into a new folder and refresh the upstream tracking ref.
-Only native tests call it. The editor has no sync UI or background jobs.
-Opening, saving and searching notes still work independently of Git.
+Git Sync is an experimental, opt-in feature for an existing Git checkout.
+Use a disposable vault and a trusted local environment. Opening a vault
+does not start Git or contact a server. Editing and search work without Git.
 
-Use disposable test data. A fetch can advance the tracking ref while
-the editor continues to see the old files. The [manual API](git-sync-architecture.md)
-adds reviewed local commits and fast-forwards. Publishing requires a
-separate confirmation and has no live end-to-end validation. The lab
-never runs a push.
+## Open the native panel
+
+1. Open the root of a standalone repository with a checked-out branch and
+   a configured upstream. Use a private repository for personal notes.
+   Verify its visibility on GitHub. BloodVault cannot verify visibility.
+2. Click **Git Sync** in the status bar or find **Git Sync** in the command
+   palette (Ctrl+P). **Enable Git Sync** runs local diagnostics. Check the
+   Git version, URL, branch, tracking ref and authentication method.
+3. In **Settings**, click the authentication method to cycle through
+   installed HTTPS helper options. SSH URLs select the SSH agent. Configure
+   credentials externally. **Confirm repository** remembers a binding to
+   this vault and destination. Review it again after changing remotes.
+   Markdown is enabled by default. Attachments and deletions are opt-in.
+4. **Check status** reads local files and cached refs. **Fetch** refreshes
+   the tracking ref without applying files. **Sync now** (Ctrl+Alt+S or
+   Command+Option+S) protects pending drafts, requests a normal save,
+   fetches and presents the proposed changes. Step through the files with
+   **Previous** and **Next**. Check exclusions before confirming.
+5. Confirm a local commit or a clean fast-forward. **Local commit** also
+   works offline against cached tracking information after confirmation
+   of the repository. A local commit requires a repository-local author
+   name and email. No sync operation automatically publishes changes.
+6. **Push changes** opens a separate review for a single eligible commit
+   from the current session. It requires the complete commit ID. Live
+   publication remains untested. Keep it out of evaluation workflows.
+
+**Backups** shows recovery points. Both history and restore commands open
+this list. Select **View versions**, choose the file and role, then review
+the digest before approving replacement. A restore is a local edit. Commit
+it separately if desired. **Conflicts** saves versions and presents short
+excerpts. Inspect the full copies before choosing. **Both** requires a
+second path and **Manual** uses the input as the entire replacement note.
+The input is intended for short text. Review the local merge separately.
+See [recovery](git-sync-recovery.md) for interrupted operations.
+
+Escape dismisses a review or requests cancellation during work. Check
+status afterward. **Pause** blocks operations until resumed. **Disconnect**
+clears the local approval. **Disable** clears the preferences. Both leave
+the repository, recovery files and external credentials intact. Verify the
+status of any external helper separately. There is no startup, timed or
+shutdown sync. The GitHub setup wizard, device management and browsing the
+full Git log are outside this milestone.
 
 ## Run the checks
 
@@ -17,7 +53,7 @@ Follow the [build instructions](../README.md#build) with Blood 0.0.25.
 The [Linux workflow](../.github/workflows/ports.yml) covers the native
 headers, Clang and wgpu. The lab also needs Python 3 (standard library)
 and a recent Git supporting `--no-lazy-fetch`. See the
-[verified toolchain and results](git-sync-benchmarks.md#v04-verification).
+[verified toolchain and results](git-sync-benchmarks.md#v05-verification).
 
 ```sh
 blood pkg fetch
@@ -28,7 +64,7 @@ python3 tools/sync_lab.py
 python3 tools/sync_lab.py --full
 ```
 
-The ordinary suite skips twenty integration tests. The first Python command
+The ordinary suite skips 21 integration tests. The first Python command
 runs just those tests. The second runs the complete suite with temporary
 repositories and the verdict cache disabled. Both work offline once the
 build dependencies are installed. The harness takes no vault or credential
@@ -82,5 +118,5 @@ client concurrently on a shared checkout.
 See [security and authentication](git-sync-security.md) and
 [diagnostics](git-sync-troubleshooting.md). The
 [conflict and recovery guide](git-sync-recovery.md) covers draft capture,
-three-way review, resumable restores and index repair. The editor has no
-sync controls yet. Scheduling and account management remain outside the lab.
+three-way review, resumable restores and index repair. See the
+[Obsidian notes](git-sync-obsidian.md) before using multiple clients.

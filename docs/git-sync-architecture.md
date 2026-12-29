@@ -1,9 +1,25 @@
-# Manual Git Sync v0.4
+# Manual Git Sync v0.5
 
-This developer API is in the native Blood namespace `vault.sync_git`.
-Only the lab invokes manual sync. The app has no menu, scheduler, plugin
-capability or automatic publishing path for it. Use disposable repositories
-and a trusted environment. See [running the lab](git-sync.md).
+The [native view](../src/sync_view.blood), command palette and shortcut
+feed the same [panel state](../src/sync_panel.blood). Each vault starts
+disabled unless it has enabled preferences. A modal review defers idle
+and blur saves, blocks editor actions and allows one request at a time.
+Git operations have no plugin entry point.
+
+The window loop captures only the panel, root, tab paths, draft text,
+encoding flags and an allowlist of environment values. A scoped
+[worker](../src/sync_worker.blood) uses a fixed environment and returns a
+result through a bounded channel. The window continues servicing events.
+Escape requests cooperative cancellation. A close request waits for the
+worker before processing normal save and quit jobs. Only a successful
+draft checkpoint can continue to the editor save queue. Dirty or held
+tabs prevent application.
+
+The editor reloads up to 16 changed, existing Markdown files individually.
+It updates the index and replaces clean open buffers. Structural changes,
+images, uncertain writes and larger updates use the normal vault rescan.
+This work and settings writes still run on the window thread. A large
+rescan may delay rendering. Check status after external edits.
 
 ## State transitions
 
@@ -39,11 +55,13 @@ stop the current operation and require inspection before retrying.
    Suspend competing writers. The engine takes a cooperative lock, fetches
    again and recomputes the plan. It compares selected file hashes, index,
    config, branch, tip IDs and policy before changing local history.
+   The explicit offline commit path skips both fetches, accepts only a
+   commit plan and repeats local validation under the same lock.
 4. Inspect the receipt. Run the queued refresh after a fast-forward.
    The existing refresh job rescans the vault and follows clean open tabs.
    A remote deletion of an open note stops before application.
 5. A caller may separately request publication for a reviewed single
-   commit. The editor has no such caller today. See the
+   commit. The panel requires the full commit ID. See the
    [publication limits](git-sync-security.md#publication).
 
 ## File policy

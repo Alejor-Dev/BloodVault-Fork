@@ -1,7 +1,10 @@
-# Conflicts and recovery in Git Sync v0.4
+# Conflicts and recovery in Git Sync v0.5
 
-These are native provider APIs for development and testing. The app has
-no recovery dialog yet. Run the [isolated lab](git-sync.md) on synthetic
+The native **Backups** view lists verified points, offers single-file
+restoration and asks for confirmation before a supported index repair.
+**Conflicts** uses the last fetched tracking ref. Fetch before comparing
+devices. Batch resume and rotation remain provider APIs.
+Run the [isolated lab](git-sync.md) on synthetic
 data. The tests in [sync_conflict_tests.blood](../src/sync_conflict_tests.blood)
 and [sync_recovery_tests.blood](../src/sync_recovery_tests.blood) show the
 calling sequence.

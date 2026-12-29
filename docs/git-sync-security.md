@@ -1,4 +1,16 @@
-# Git Sync v0.4 security boundaries
+# Git Sync v0.5 security boundaries
+
+## Local storage
+
+Under the platform configuration directory, BloodVault uses
+`BloodVault/sync-<SHA-256 of the vault root>/settings` and a sibling
+`recovery` directory. Settings hold policy flags, pause state, the helper
+selection, a digest of the root, URL and refs, and a UTC timestamp.
+They store no credential or note text. The binding detects a changed
+destination. It cannot defend against a writer with access to settings.
+Keep this directory private and outside synchronized or shared folders.
+Recovery points can contain complete plaintext notes and unsaved drafts.
+Disabling the feature retains them.
 
 ## Consent and credentials
 
@@ -96,14 +108,14 @@ the directory could also replace its checksums. Use a trusted private
 directory with a single writer. Archives contain the same sensitive data.
 
 The engine limits each plan to 128 selected paths and each individual
-file or index copy to 32 MiB. A v0.4 point allows 512 MiB of payload,
+file or index copy to 32 MiB. A recovery point allows 512 MiB of payload,
 including the index and version copies. Command logs, temporary indexes
 and manifests are outside that payload budget. A normal fast-forward
 also limits incoming blobs to 128 MiB total and 8 MiB per Markdown note.
 The advisory lock cannot prevent a non-cooperating writer from racing the
 last filesystem check. Branch and index updates remain separate operations.
-There is no automatic rollback or recovery UI. Use synthetic data until
-platform validation and integration are complete.
+Recovery requires review and explicit approval. Use synthetic data until
+platform validation is complete.
 
 ## Publication
 
@@ -116,7 +128,7 @@ tag following or submodule recursion. The provider rechecks the advertised
 tip and refreshes tracking after success. A remote can still change between
 observations. An interruption can leave the result unknown.
 
-No push was executed for v0.4, including in the synthetic lab. Tests cover
+No push was executed for v0.5, including in the synthetic lab. Tests cover
 preconditions and argument construction. Server acceptance, rejection,
 credentials with write permission and post-publication verification remain
 untested. Existing ahead histories and multi-commit backlogs require

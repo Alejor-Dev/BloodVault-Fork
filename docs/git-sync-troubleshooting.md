@@ -1,4 +1,9 @@
-# Git Sync v0.4 diagnostics
+# Git Sync v0.5 diagnostics
+
+Open **Git Sync → Settings → Diagnostics** for a local check.
+If the status is Unchecked, run **Check status**. If preferences cannot
+be saved, verify the configuration directory is writable and outside
+repositories. Sync can be disabled while you continue editing locally.
 
 The [lab](git-sync.md) returns typed failures. Keep local work intact and
 inspect the cause before retrying. Never paste secrets or raw Git traces
