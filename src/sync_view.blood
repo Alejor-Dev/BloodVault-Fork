@@ -58,7 +58,7 @@ priv fn git_home(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
         }
     } else if g.screen == .Settings {
         let version = if g.version.is_empty() { "Unchecked" } else { g.version.clone() }
-        git_line(mut v, "mode", "$version   /   Manual sync   /   Markdown   /   Local recovery copies", th.soft)
+        git_line(mut v, "mode", "$version   /   ${g.schedule.title()}   /   Markdown   /   Local recovery copies", th.soft)
         if !git_fits(mut v, g.url) || !git_fits(mut v, "${g.branch}    →    ${g.upstream}") { git_too_long(th, mut v) }
         v.row("preferences", git_row()) { mut v =>
             git_button(th, mut v, "auth", g.auth_name())
@@ -77,7 +77,7 @@ priv fn git_home(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
     } else {
         let last = if g.last.is_empty() { "Never" } else { g.last.clone() }
         git_line(mut v, "counts", "Changed files    ${g.pending}    /    ${g.ahead} ahead    /    ${g.behind} behind    /    ${s.dirty_tabs()} unsaved", th.soft)
-        git_line(mut v, "time", "Last sync   $last     /     Next   Manual     /     ${g.auth_name()}", th.muted)
+        git_line(mut v, "time", "Last sync   $last     /     Next   ${g.next_run()}     /     ${g.auth_name()}", th.muted)
         v.row("actions", git_row()) { mut v =>
             git_button(th, mut v, "sync", "Sync now", true)
             git_button(th, mut v, "status", "Check status")
@@ -192,11 +192,13 @@ priv fn git_panel(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
                     v.row("navigation", git_row()) { mut v =>
                         git_button(th, mut v, "home", "Overview", g.screen == .Overview)
                         git_button(th, mut v, "settings", "Settings", g.screen == .Settings)
+                        git_button(th, mut v, "schedule", "Automatic", g.screen == .Schedule || g.screen == .Consent)
                         git_button(th, mut v, "history", "Backups", g.screen == .History)
                         git_button(th, mut v, "conflicts", "Conflicts", g.screen == .Conflicts)
                     }
                 }
                 if g.screen == .Overview || g.screen == .Settings { git_home(th, s, mut v) }
+                else if g.screen == .Schedule || g.screen == .Consent { git_schedule(th, s, mut v) }
                 else { git_review(th, g, mut v) }
                 if !g.detail.is_empty() { git_line(mut v, "detail", g.detail, if g.issue { th.link } else { th.soft }) }
             }
@@ -205,4 +207,43 @@ priv fn git_panel(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
         v.on_click(.Idle)
     }
     v.on_click(.Escape)
+}
+
+priv fn git_schedule(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
+    let g = s.git
+    let c = g.schedule
+    let destination = "${g.url}    /    ${g.upstream}"
+    if !g.connected(s.root) || !git_fits(mut v, destination) {
+        git_line(mut v, "notice", "Check the destination in Settings before enabling automatic sync.", th.soft)
+        git_button(th, mut v, "manual-only", "Turn off automation")
+        return
+    }
+    git_line(mut v, "destination", destination, th.text)
+    if g.screen == .Consent {
+        git_line(mut v, "warning", "Automatically commit and publish eligible new and edited files?", th.text, 15.0)
+        let kinds = if g.policy.attachments { "Markdown and pictures" } else { "Markdown" }
+        git_line(mut v, "policy", "$kinds. No automatic deletions. Verify privacy on GitHub.", th.soft)
+        git_input(th, mut v, "Type PUBLISH to authorize future uploads without individual reviews", g.input)
+        v.row("confirm", git_row()) { mut v =>
+            git_button(th, mut v, "schedule", "Cancel")
+            if g.input == "PUBLISH" { git_button(th, mut v, "two-way", "Enable automatic uploads", true) }
+        }
+        return
+    }
+    v.row("modes", git_row()) { mut v =>
+        git_button(th, mut v, "manual-only", "Off", c.mode == .Off)
+        git_button(th, mut v, "download", "Download only", c.mode == .Download)
+        if g.auth != .Anonymous { git_button(th, mut v, "choose-upload", "Two-way…", c.mode == .TwoWay) }
+    }
+    git_line(mut v, "policy", if g.auth == .Anonymous { "Downloads apply clean updates. Select a sign-in method for uploads." }
+        else { "Automatic sync stops for conflicts, deletions and existing local commits." }, th.soft)
+    v.row("timer", git_row()) { mut v =>
+        git_button(th, mut v, "interval", if c.minutes == 0 { "Timer off" } else { "Every ${c.minutes} min" })
+        git_button(th, mut v, "idle-delay", if c.idle == 0 { "Idle off" } else { "After ${c.idle}s idle" })
+    }
+    v.row("events", git_row()) { mut v =>
+        git_button(th, mut v, "startup", if c.startup { "On open   On" } else { "On open   Off" })
+        git_button(th, mut v, "on-focus", if c.focus { "On focus   On" } else { "On focus   Off" })
+        git_button(th, mut v, "on-close", if c.on_close { "On close   On" } else { "On close   Off" })
+    }
 }

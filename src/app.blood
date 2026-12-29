@@ -1187,6 +1187,13 @@ priv fn State.focus_editor(s: State, mut cmds: ui.Cmds<Msg>) {
 }
 
 pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
+    if s.git.busy && !s.git.open {
+        match m {
+            .Close => { s.git.closing = true; s.git.cancel = true; return }
+            .Escape => { s.git.cancel = true; return }
+            _ => {}
+        }
+    }
     // A review is modal. Keep edits, plugins and vault switches out of
     // the interval between checking a plan and confirming its result.
     if s.git.open {

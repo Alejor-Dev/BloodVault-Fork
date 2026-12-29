@@ -27,8 +27,11 @@ priv fn shell(s: vault.app.State, mut sh: ui.app.Shell<Win, vault.app.Msg>) {
 }
 
 /// Service window events while a single scoped task owns the Git operation.
-/// The modal overlay gates other commands until the worker has returned.
+/// Background work yields to editing. Modal reviews and exit sync keep
+/// the editor stable until the worker has returned.
 priv fn git_turn(mut r: ui.app.Runner<Win, vault.app.Msg>, mut s: vault.app.State) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ui.WindowHost } {
+    let elapsed = std.time.Timer.start()
+    let background = s.git.request == "auto" && !s.done
     let source = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move source)
     let token = source.token()
@@ -44,6 +47,8 @@ priv fn git_turn(mut r: ui.app.Runner<Win, vault.app.Msg>, mut s: vault.app.Stat
             provide { std.sys.Env.Fixed(env.clone()) } { let _ = replies.try_send(vault.sync_git.execute(input, token)) }
         }
         while replies.len() == 0 {
+            if s.done && elapsed.elapsed_ns() >= 4000000000 { s.git.cancel = true }
+            if background && (s.dirty_tabs() > 0 || !s.jobs.is_empty() || s.loading) { s.git.cancel = true }
             if s.git.cancel { source.cancel() }
             if !r.next(mut s, shell, { _, st, mut v => vault.view.draw(st, mut v) }, vault.app.update) {
                 source.cancel()
@@ -53,6 +58,7 @@ priv fn git_turn(mut r: ui.app.Runner<Win, vault.app.Msg>, mut s: vault.app.Stat
         }
         std.tasks.Task.join_ok(move worker)
     }
+    let deferred = s.git.deferred.clone()
     let closing = s.git.closing
     let cancelled = s.git.cancel
     let result = replies.try_recv()
@@ -62,7 +68,11 @@ priv fn git_turn(mut r: ui.app.Runner<Win, vault.app.Msg>, mut s: vault.app.Stat
         .Err(_) => vault.sync_git.problem(mut s.git, .Interrupted)
     }
     if cancelled && !s.git.continuation.is_empty() { vault.sync_git.problem(mut s.git, .Cancelled) }
-    if closing {
+    if !closing && !deferred.is_empty() {
+        vault.sync_git.handle(mut s.git, s.root, deferred)
+    }
+    if closing && !s.done {
+        s.git.closing = true
         s.git.open = false
         s.git.continuation = ""
         s.autosave()
@@ -95,9 +105,11 @@ priv fn window(root: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env
         let host = r.window_handle(.Main)
         if host == 0 { continue }
         let dirty = false
+        let regained = false
         // Leaving the window writes what is pending. Coming back reads what others changed.
         if !s.git.open && r.window(.Main) is .Some(info) && info.focused != focused {
             focused = info.focused
+            regained = focused
             if !focused { s.autosave() } else if !s.root.is_empty() { s.jobs.push(.Refresh) }
         }
         if !s.git.open && quiet.due(s.unsaved_mark(), clock.elapsed_ns() / 1000000) { s.autosave() }
@@ -110,8 +122,15 @@ priv fn window(root: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env
             }
             if vault.work.run(mut s, host) { dirty = true }
             vault.sync_git.persist(mut s.git, s.root)
-            if !s.git.request.is_empty() && !s.done {
+            let now = clock.elapsed_ns() / 1000000
+            let available = s.git.automatic() && !s.loading && s.dialog is .None && s.palette is .None &&
+                s.jobs.is_empty() && s.dirty_tabs() == 0 && !s.git.closing
+            let automatic = vault.sync_git.due(mut s.git, now, regained, available, s.done)
+            if !s.done { s.git.closing = false }
+            if automatic || (!s.git.request.is_empty() && !s.done) {
+                if s.done { s.git.open = true }
                 git_turn(mut r, mut s)
+                if automatic { vault.sync_git.complete(mut s.git, clock.elapsed_ns() / 1000000) }
                 if s.git.refresh { vault.work.refresh_git(mut s) }
                 if !s.git.continuation.is_empty() {
                     let next = std.mem.replace(mut s.git.continuation, "")
