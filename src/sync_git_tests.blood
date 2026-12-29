@@ -1,0 +1,158 @@
+namespace vault.sync_git
+
+test "tracking preserves complete names and both graph counts" {
+    let refs = "refs/heads/notes/índice\nrefs/remotes/cloud/notes/índice\n"
+    assert parse(refs, "0\t0\n") is .Ok(t) && t.ahead == 0 && t.behind == 0
+    assert parse(refs, "12\t3\n") is .Ok(t) && t.branch == "refs/heads/notes/índice"
+        && t.upstream == "refs/remotes/cloud/notes/índice" && t.ahead == 12 && t.behind == 3
+}
+
+test "tracking rejects incomplete, noncanonical or extra output" {
+    let refs = "refs/heads/a\nrefs/remotes/b/c\n"
+    for counts in ["", "0 0\n", "1\t2", "1\t\n", "0\t2\t3\n", "01\t3\n", "1\t-1\n", "18446744073709551616\t1\n"] {
+        assert parse(refs, counts) is .Err(.InvalidOutput)
+    }
+    for bad in ["HEAD\nrefs/remotes/b/c\n", "refs/heads/a\n", "refs/heads/a\nrefs/heads/b\n", "refs/heads/\nrefs/remotes/r/a\n", "$refs\n"] {
+        assert parse(bad, "0\t0\n") is .Err(.InvalidOutput)
+    }
+}
+
+test "tracking refuses a relative executable and a non-repository before spawning" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        assert inspect("git", root, stop) is .Err(.Unavailable)
+        assert inspect(root, root, stop) is .Err(.InvalidRoot)
+        std.sys.Fs.write(std.path.join(root, ".git"), std.bytes.of_str("gitdir: ../somewhere"))?
+        assert inspect(root, root, stop) is .Err(.InvalidRoot)
+    }
+}
+
+/// Keep Git and Python optional for the normal BloodVault suite.
+priv fn lab_root() -> str needs { std.sys.Env, std.r#test.Asserts } {
+    let root = std.sys.Env.var_non_empty("BV_SYNC_LAB") ?? ""
+    if root.is_empty() { std.r#test.skip("run python3 tools/sync_lab.py") }
+    root
+}
+
+priv fn worker(git: str, root: str, stop: std.tasks.CancelToken) -> Result<Tracking, Problem> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let results = std.sync.Channel.new<Result<Tracking, Problem>>(1)
+    scope {
+        let task = fork {
+            let _ = results.try_send(inspect(git, root, stop))
+        }
+        std.tasks.Task.join_ok(move task)
+    }
+    let answer = results.try_recv()
+    std.sync.Channel.release(move results)
+    match answer {
+        .Ok(item) => item.clone()
+        .Err(_) => .Err(.Interrupted)
+    }
+}
+
+test "sync lab reads three real Git checkouts on a worker" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        for (device, ahead, behind) in [("A", 1u64, 0u64), ("B", 0u64, 1u64), ("C", 1u64, 1u64)] {
+            let got = worker(git, std.path.join(root, device), stop)
+            assert got is .Ok(t) && t.branch == "refs/heads/notes/índice" && t.upstream == "refs/remotes/cloud/notes/índice"
+                && t.ahead == ahead && t.behind == behind
+        }
+        assert inspect(git, std.path.join(root, "seed"), stop) is .Err(.Rejected(_))
+        assert inspect(std.path.join(root, "absent"), std.path.join(root, "A"), stop) is .Err(.Unavailable)
+        source.cancel()
+        assert inspect(git, std.path.join(root, "A"), stop) is .Err(.Cancelled)
+    }
+}
+
+/// Fixed Python snippets only exercise process boundaries. Git always uses
+/// the two argument vectors in query().
+priv fn fixture_cmd(program: str, script: str) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.args = ["-I", "-S", "-c", script.clone()]
+    cmd.env = .Some([])
+    cmd.timeout_ns = BUDGET_NS
+    cmd
+}
+
+test "sync lab caps raw output and discards diagnostics" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let _ = lab_root()
+        let python = std.sys.Env.var_non_empty("BV_SYNC_PYTHON") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let noisy = fixture_cmd(python, "import sys; sys.stderr.write('private' * 50000); print('ok')")
+        assert capture(noisy, stop) is .Ok(text) && text.trim() == "ok"
+        let failed = fixture_cmd(python, "import sys; print('partial'); sys.exit(17)")
+        assert capture(failed, stop) is .Err(.Rejected(17))
+        let large = fixture_cmd(python, "print('a' * 1000000)")
+        assert capture(large, stop) is .Err(.TooLarge)
+        let bad = fixture_cmd(python, "import sys; sys.stdout.buffer.write(bytes([255]))")
+        assert capture(bad, stop) is .Err(.InvalidOutput)
+    }
+}
+
+priv fn cancel_running(cmd: std.sys.Command, ready: str) -> Result<str, Problem> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    scope {
+        let task = fork { capture(cmd, source.token()) }
+        let timer = std.time.Timer.start()
+        while timer.elapsed_ms() < 2000 {
+            if std.sys.Fs.exists(ready) catch { _ => false } { break }
+            std.time.sleep(std.time.millis(10))
+        }
+        source.cancel()
+        std.tasks.Task.join_ok(move task)
+    }
+}
+
+test "sync lab bounds silent processes and cancels an active worker" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let _ = lab_root()
+        let python = std.sys.Env.var_non_empty("BV_SYNC_PYTHON") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let silent = fixture_cmd(python, "import time; time.sleep(10)")
+        silent.timeout_ns = 200000000
+        assert capture(silent, source.token()) is .Err(.TimedOut)
+        let early = fixture_cmd(python, "import os,time; os.close(1); time.sleep(10)")
+        early.timeout_ns = 200000000
+        assert capture(early, source.token()) is .Err(.TimedOut)
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ready = std.path.join(tmp.path(), "started")
+        let running = fixture_cmd(python, "import sys,time; open(sys.argv[1],'xb').close(); time.sleep(10)")
+        running.args.push(ready.clone())
+        let timer = std.time.Timer.start()
+        assert cancel_running(running, ready) is .Err(.Cancelled)
+        assert std.sys.Fs.exists(ready)?
+        assert timer.elapsed_ms() < 3000
+    }
+}
+
+test "sync lab leaves BloodVault looking at the working copy, not the index" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = std.path.join(lab_root(), "B")
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let before = vault.disk.open(root, "Home & ideas.md")?
+        assert before.text == "not staged\n"
+        assert worker(git, root, source.token()) is .Ok(t) && t.behind == 1
+        let loaded = vault.disk.load(root)?
+        assert loaded.index.len() == 1 && loaded.index.notes[0].text == before.text
+        let after = vault.disk.open(root, "Home & ideas.md")?
+        assert after.stamp == before.stamp
+    }
+}

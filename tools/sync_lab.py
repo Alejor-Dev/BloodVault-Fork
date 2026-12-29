@@ -1,0 +1,116 @@
+"""Exercise Blood's local Git probe with three disposable checkouts, offline."""
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+PROJECT = Path(__file__).resolve().parents[1]
+BRANCH = "notes/índice"
+NOTE = "Home & ideas.md"
+
+
+def create_lab(root, executable):
+    # No inherited Git directory, user configuration, identity or network.
+    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TEMP", "TMP") if k in os.environ}
+    env.update(
+        HOME=str(root),
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_ALLOW_PROTOCOL="file",
+        GIT_AUTHOR_NAME="Lab",
+        GIT_COMMITTER_NAME="Lab",
+        GIT_AUTHOR_EMAIL="lab@example.invalid",
+        GIT_COMMITTER_EMAIL="lab@example.invalid",
+    )
+
+    def git(folder, *args):
+        subprocess.run(
+            [executable, *args], cwd=folder, env=env, stdin=subprocess.DEVNULL,
+            check=True, timeout=15, stdout=subprocess.DEVNULL,
+        )
+
+    def edit(folder, text):
+        (folder / NOTE).write_bytes(
+            ("---\r\ntags: [lab]\r\n---\r\n[[Índice]] #lab\r\n" + text + "\r\n").encode()
+        )
+        git(folder, "add", "--", NOTE)
+        git(folder, "commit", "-qm", text)
+
+    seed = root / "seed"
+    remote = root / "remote.git"
+    git(root, "init", "-q", "-b", BRANCH, "seed")
+    (seed / ".obsidian").mkdir()
+    (seed / ".obsidian" / "app.json").write_bytes(b"{}\n")
+    (seed / ".gitignore").write_bytes(b".trash/\n")
+    (seed / "image.bin").write_bytes(bytes(range(256)))
+    git(seed, "add", "--", ".obsidian/app.json", ".gitignore", "image.bin")
+    edit(seed, "base")
+    git(root, "clone", "-q", "--bare", "--no-local", "seed", "remote.git")
+    for device in ("A", "B", "C"):
+        git(root, "clone", "-q", "--no-local", "-o", "cloud", "remote.git", device)
+    edit(seed, "remote edit")
+    git(remote, "fetch", "-q", str(seed), f"refs/heads/{BRANCH}:refs/heads/{BRANCH}")
+    for device in ("A", "B", "C"):
+        git(root / device, "fetch", "-q", "cloud")
+    git(root / "A", "merge", "-q", "--ff-only", "@{upstream}")
+    edit(root / "A", "local edit")
+    edit(root / "C", "concurrent edit")
+    # Preserve a foreign staged change, an unstaged edit and an ignored file.
+    b = root / "B"
+    (b / NOTE).write_bytes(b"staged\n")
+    git(b, "add", "--", NOTE)
+    (b / NOTE).write_bytes(b"not staged\n")
+    (b / ".trash").mkdir()
+    (b / ".trash" / "old.md").write_bytes(b"ignored\n")
+
+
+def snapshot(root):
+    # Include refs, index, objects, config, hidden and ignored files.
+    return {
+        p.relative_to(root): hashlib.sha256(p.read_bytes()).digest()
+        for p in root.rglob("*") if p.is_file()
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--full", action="store_true", help="also run all app tests")
+    args = parser.parse_args()
+    tests = ["blood", "test", "src"]
+    if not args.full:
+        tests += ["--engine", "native", "-k", "sync lab"]
+    git = shutil.which("git")
+    if not git:
+        raise SystemExit("The sync lab needs Git on PATH.")
+    git = str(Path(git).resolve())
+    with tempfile.TemporaryDirectory(prefix="BloodVault lab & í ") as tmp:
+        root = Path(tmp).resolve()
+        create_lab(root, git)
+        before = snapshot(root)
+        env = dict(os.environ, BV_SYNC_LAB=str(root), BV_SYNC_GIT=git,
+                   BV_SYNC_PYTHON=sys.executable, BLOOD_NO_VERDICT_CACHE="1")
+        try:
+            result = subprocess.run(
+                tests,
+                cwd=PROJECT, env=env, timeout=180, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True,
+            )
+            print(result.stdout, end="")
+            result.check_returncode()
+            if "skipped=0" not in result.stdout or "executed=0 " in result.stdout:
+                raise SystemExit("The native lab tests did not run.")
+        finally:
+            if snapshot(root) != before:
+                raise SystemExit("Probe changed the fixture!")
+        print(f"A +1/-0, B +0/-1, C +1/-1. All {len(before)} files unchanged.")
+
+
+if __name__ == "__main__":
+    main()
