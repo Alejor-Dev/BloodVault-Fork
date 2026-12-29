@@ -156,6 +156,16 @@ test "sync lab commits literal reviewed paths only and retains unrelated edits" 
         assert fingerprint(receipt.backup, "files/picture.png")? == fingerprint(path, "image.bin")?
         assert status(git, path, stop)?.changes.len() == 2
         assert tip(git, "$root/seed", "HEAD", stop)? == plan.target
+        // Exercise the guards and construct arguments without starting a push.
+        assert (try { outbound(git, remote, receipt, plan.head, stop)? }) is .Err(.NotApproved)
+        let branch = outbound(git, remote, receipt, receipt.head, stop)?
+        assert branch == "refs/heads/notes/índice"
+        assert (try { push_arguments(remote.url, branch, receipt.head, plan.target, receipt.head)? }) is .Err(.Changed)
+        let args = push_arguments(remote.url, branch, receipt.head, plan.target, plan.target)?
+        assert args.len() == 7 && args[6] == "${receipt.head}:refs/heads/notes/índice"
+        for arg in args { assert !arg.contains("force") && !arg.starts_with("+") }
+        std.sys.Fs.write("$path/[abc].md", std.bytes.of_str("newer text"))?
+        assert (try { outbound(git, remote, receipt, receipt.head, stop)? }) is .Err(.Changed)
     }
 }
 

@@ -1,0 +1,62 @@
+/// Outbound traffic has its own approval boundary. Neither preview nor
+/// apply_confirmed calls this entry point. Never infer permission from fetch.
+namespace vault.sync_git
+
+priv fn outbound(git: str, remote: Endpoint, receipt: Receipt, approved_id: str, stop: std.tasks.CancelToken) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let plan = receipt.approved.clone()
+    if receipt.action != .Commit || plan.action != .Commit || plan.head != plan.target ||
+        receipt.head != approved_id || remote.url != plan.url || receipt.tracking.ahead != 1 {
+        fail .NotApproved
+    }
+    let root = plan.root.clone()
+    let id = object_id(approved_id)?
+    let config = preflight(git, root, stop)?
+    let report = describe(git, root, config, stop)?
+    if report.conflicted { fail .Conflict }
+    if report.staged { fail .Staged }
+    if setting(config, "remote.${report.remote}.url")? != remote.url ||
+        fingerprint(root, ".git/config")? != plan.config_digest { fail .Changed }
+    let _ = verify_result(git, plan, id, stop)?
+    let line = local(git, root, ["rev-list", "--parents", "-n", "1", id.clone()], stop)?
+    if line != "$id ${plan.target}\n" { fail .NotApproved }
+    for item in plan.files {
+        if fingerprint(root, item.path)? != item.digest { fail .Changed }
+        if fingerprint(receipt.backup, "files/${item.path}")? != item.digest { fail .BackupFailed }
+    }
+    validate_candidate(git, plan, id, receipt.backup, stop)?
+    let name = plan.tracking.branch[11..].clone()
+    let branch = setting(config, "branch.$name.merge")?
+    if !branch.starts_with("refs/heads/") || branch.len() <= 11 { fail .UnsupportedRemote }
+    branch
+}
+
+priv fn push_arguments(url: str, branch: str, id: str, expected: str, observed: str) -> Vec<str> fails { Problem } {
+    if observed != expected { fail .Changed }
+    // One exact source object and destination branch. Never force or send tags.
+    ["push", "--quiet", "--no-follow-tags", "--recurse-submodules=no", "--", url.clone(), "$id:$branch"]
+}
+
+/// The caller must separately confirm the URL and the full reviewed commit
+/// ID. Unrelated ahead commits, multiple commits and changed remotes stop.
+pub fn publish_confirmed(git: str, state: vault.app.State, policy: Policy, url: str, auth: Auth, receipt: Receipt, approved_id: str, stop: std.tasks.CancelToken) -> Tracking needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    ready(state, policy)?
+    let plan = receipt.approved.clone()
+    if policy != plan.policy || state.root != plan.root || url != plan.url { fail .NotApproved }
+    let remote = github(url, auth)?
+    let root = state.root.clone()
+    let _ = preflight(git, root, stop)?
+    let fd = std.sys.Fs.open("$root/.git/config", .ReadNonBlockNoFollow) catch { _ => fail .InvalidRoot }
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { _ => fail .Busy }
+    let branch = outbound(git, remote, receipt, approved_id, stop)?
+    let name = branch[11..].clone()
+    let observed = advertised(git, root, remote, name, stop)?
+    let args = push_arguments(url, branch, approved_id, plan.target, observed)?
+    if outbound(git, remote, receipt, approved_id, stop)? != branch { fail .Changed }
+    let _ = transport(git, root, remote, args, stop, true)?
+    if advertised(git, root, remote, name, stop)? != approved_id { fail .Changed }
+    let result = fetch_locked(git, root, remote, stop)?
+    if result.tracking.branch != plan.tracking.branch || result.tracking.upstream != plan.tracking.upstream ||
+        result.tracking.ahead != 0 || result.tracking.behind != 0 || tip(git, root, "HEAD", stop)? != approved_id { fail .Changed }
+    result.tracking.clone()
+}
