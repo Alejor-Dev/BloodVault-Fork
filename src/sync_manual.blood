@@ -54,7 +54,7 @@ pub fn request_save(mut state: vault.app.State, policy: Policy) fails { Problem 
 
 priv fn ready(state: vault.app.State, policy: Policy) fails { Problem } {
     if !policy.enabled { fail .Disabled }
-    if state.root.is_empty() { fail .InvalidRoot }
+    if state.root.is_empty() || state.root.contains("\t") || state.root.contains("\n") || state.root.contains("\r") { fail .InvalidRoot }
     if state.dirty_tabs() != 0 { fail .Unsaved }
     for tab in state.tabs { if tab.held { fail .Unsaved } }
     if !state.jobs.is_empty() { fail .Busy }
@@ -160,4 +160,94 @@ priv fn preview_from(git: str, state: vault.app.State, remote: Endpoint, policy:
 pub fn preview(git: str, state: vault.app.State, url: str, auth: Auth, policy: Policy, stop: std.tasks.CancelToken) -> Plan needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
     ready(state, policy)?
     preview_from(git, state, github(url, auth)?, policy, stop)?
+}
+
+priv fn incoming(git: str, plan: Plan, stop: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let total: u64 = 0
+    for item in plan.files {
+        let name = item.path.clone()
+        if item.kind != "A" {
+            let work = object_id(local(git, plan.root, ["hash-object", "--", name.clone()], stop)?)?
+            if work != tip(git, plan.root, "${plan.head}:$name", stop)? { fail .Changed }
+        }
+        if item.kind == "D" { continue }
+        let row = local(git, plan.root, ["ls-tree", "-z", plan.target.clone(), "--", name.clone()], stop)?
+        if !row.starts_with("100644 blob ") { fail .Protected }
+        let text = local(git, plan.root, ["cat-file", "-s", "${plan.target}:$name"], stop)?
+        let size = std.num.parse_u64(text.trim().clone()) catch { _ => fail .InvalidOutput }
+        if size > IMAGE_LIMIT { fail .TooLarge }
+        total += size
+        if total > 134217728 { fail .TooLarge }
+    }
+}
+
+priv fn verify_result(git: str, plan: Plan, expected: str, stop: std.tasks.CancelToken) -> Tracking needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let report = status(git, plan.root, stop)?
+    if report.staged || report.conflicted || report.tracking.branch != plan.tracking.branch ||
+        report.tracking.upstream != plan.tracking.upstream || tip(git, plan.root, "HEAD", stop)? != expected ||
+        tip(git, plan.root, report.tracking.upstream, stop)? != plan.target { fail .Changed }
+    if report.changes.len() != plan.excluded.len() { fail .Changed }
+    for i in 0..plan.excluded.len() {
+        if report.changes[i].path != plan.excluded[i] { fail .Changed }
+    }
+    if plan.action == .FastForward && (report.tracking.ahead != 0 || report.tracking.behind != 0) { fail .Changed }
+    if plan.action == .Commit && (report.tracking.ahead != plan.tracking.ahead + 1 || report.tracking.behind != 0) { fail .Changed }
+    report.tracking.clone()
+}
+
+priv fn apply_from(git: str, state: vault.app.State, remote: Endpoint, policy: Policy, plan: Plan, parent: str, stop: std.tasks.CancelToken) -> Receipt needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    ready(state, policy)?
+    if plan.root != state.root || plan.url != remote.url || policy != plan.policy { fail .Changed }
+    let root = state.root.clone()
+    let _ = preflight(git, root, stop)?
+    let fd = std.sys.Fs.open("$root/.git/config", .ReadNonBlockNoFollow) catch { _ => fail .InvalidRoot }
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { _ => fail .Busy }
+    let _ = fetch_locked(git, root, remote, stop)?
+    if snapshot_plan(git, root, remote, policy, stop)? != plan { fail .Changed }
+    let folder = ""
+    let expected = plan.head.clone()
+    if plan.action == .Commit || plan.action == .FastForward {
+        if plan.action == .Commit { require_identity(git, root, stop)? }
+        else {
+            for item in plan.files {
+                if item.kind == "D" && state.tab_of(item.path).is_some() { fail .Conflict }
+            }
+            incoming(git, plan, stop)?
+        }
+        folder = backup(plan, parent, stop)?
+        if snapshot_plan(git, root, remote, policy, stop)? != plan { fail .Changed }
+        if plan.action == .Commit {
+            expected = record(git, plan, remote, folder, stop)?
+        } else {
+            // Never merge divergent histories. This exact object was reviewed.
+            let _ = local(git, root, ["merge", "--quiet", "--ff-only", "--no-autostash",
+                "--no-overwrite-ignore", "--no-edit", "--no-stat", plan.target.clone()], stop) catch { _ => fail .RecoveryRequired }
+            expected = plan.target.clone()
+        }
+    }
+    let tracking = verify_result(git, plan, expected, stop)?
+    let now = std.sys.Clock.wall().ns
+    if !folder.is_empty() {
+        let result = "utc_ns\t$now\nhead\t$expected\nahead\t${tracking.ahead}\nbehind\t${tracking.behind}\n"
+        store_verified("$folder/result.tsv", std.bytes.Bytes.from_vec(std.bytes.of_str(result))) catch { _ => fail .RecoveryRequired }
+    }
+    Receipt { action: plan.action, head: expected, tracking, backup: folder, finished_ns: now, approved: plan.clone() }
+}
+
+priv fn refresh_after(mut state: vault.app.State, receipt: Receipt) {
+    if receipt.action != .FastForward { return }
+    for item in receipt.approved.files {
+        if vault.path.is_picture(item.path) { state.drop_pictures(); break }
+    }
+    state.jobs.push(.Refresh)
+}
+
+/// Apply only after showing the plan and obtaining explicit approval.
+/// Keep editor writes suspended until completion, then reload affected paths.
+pub fn apply_confirmed(git: str, mut state: vault.app.State, auth: Auth, policy: Policy, plan: Plan, backup_parent: str, stop: std.tasks.CancelToken) -> Receipt needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    ready(state, policy)?
+    let done = apply_from(git, state, github(plan.url, auth)?, policy, plan, backup_parent, stop)?
+    refresh_after(mut state, done)
+    done
 }

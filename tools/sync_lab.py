@@ -56,10 +56,14 @@ def create_lab(root, executable):
     for device in ("A", "B", "C"):
         git(root, "clone", "-q", "--no-local", "-o", "cloud", "remote.git", device)
     git(root, "clone", "-q", "--no-local", "-o", "cloud", str(remote), "download")
+    for name in ("incoming", "racing"):
+        git(root, "clone", "-q", "--no-local", "-o", "cloud", str(remote), name)
     edit(seed, "remote edit")
     git(remote, "fetch", "-q", str(seed), f"refs/heads/{BRANCH}:refs/heads/{BRANCH}")
     for device in ("A", "B", "C"):
         git(root / device, "fetch", "-q", "cloud")
+    for name in ("incoming", "racing"):
+        git(root / name, "fetch", "-q", "cloud")
     # Simulate a remote tip behind the last observed commit without a force update.
     git(root, "clone", "-q", "--no-local", "-o", "cloud", str(remote), "rewritten")
     edit(root / "rewritten", "previously observed tip")
@@ -90,7 +94,15 @@ def create_lab(root, executable):
 def snapshot(root):
     # Include refs, index, objects, config, hidden and ignored files.
     def transfer_metadata(path):
-        # Only objects, the one remote-tracking ref and its reflog may change.
+        # Allow only explicitly exercised changes in the three writable fixtures.
+        if path == Path("racing") / NOTE:
+            return True  # A test edits the same file between preview and confirmation.
+        if path == Path("incoming") / NOTE:
+            return True
+        incoming = Path("incoming/.git")
+        branch = Path("refs/heads") / BRANCH
+        if path in {incoming / p for p in ("ORIG_HEAD", "index", "logs/HEAD", branch, Path("logs") / branch)}:
+            return True
         base = Path("download/.git")
         ref = Path("refs/remotes/cloud") / BRANCH
         return base / "objects" in path.parents or path in (base / ref, base / "logs" / ref)
@@ -133,6 +145,10 @@ def main():
         finally:
             if snapshot(root) != before:
                 raise SystemExit("Probe changed the fixture!")
+        if (root / "incoming" / NOTE).read_bytes() != (root / "seed" / NOTE).read_bytes():
+            raise SystemExit("Fast-forward did not reproduce the remote note.")
+        if (root / "racing" / NOTE).read_bytes() != b"late edit\n":
+            raise SystemExit("Concurrent edit lost.")
         if args.github:
             print("Anonymous GitHub clone and fetch passed on the public fork.")
         print(f"A +1/-0, B +0/-1, C +1/-1. All {len(before)} protected files unchanged.")

@@ -75,3 +75,123 @@ test "sync lab verifies external recovery bytes and refuses stale previews" {
         assert (try { backup(plan, tmp.path(), stop)? }) is .Err(.Changed)
     }
 }
+
+test "sync lab applies reviewed fast forward once and stops on concurrent edits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let remote = fixture_remote(root)
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let state = vault.app.State.new()
+        state.loaded("$root/incoming", vault.disk.load("$root/incoming")?)
+        assert vault.work.run(mut state, 0)
+        assert state.tabs[0].buf.text.contains("base")
+        let policy = Policy { enabled: true }
+        let plan = preview_from(git, state, remote, policy, stop)?
+        assert plan.action == .FastForward && plan.files.len() == 1
+        let name = "Home & ideas.md"
+        let original = fingerprint(state.root, name)?
+        assert (try { apply_from(git, state, remote, policy, plan, "$root/missing", stop)? }) is .Err(.BackupFailed)
+        assert tip(git, state.root, "HEAD", stop)? == plan.head && fingerprint(state.root, name)? == original
+        let done = apply_from(git, state, remote, policy, plan, tmp.path(), stop)?
+        refresh_after(mut state, done)
+        assert vault.work.run(mut state, 0)
+        assert state.tabs[0].buf.text.contains("remote edit")
+        assert done.head == plan.target && done.tracking.behind == 0
+        assert fingerprint(done.backup, "files/$name")? == original
+        assert std.sys.Fs.exists("${done.backup}/result.tsv")?
+        assert fingerprint(state.root, name)? == fingerprint("$root/seed", name)?
+        assert (try { apply_from(git, state, remote, policy, plan, tmp.path(), stop)? }) is .Err(.Changed)
+        let same = preview_from(git, state, remote, policy, stop)?
+        assert same.action == .Current
+        assert apply_from(git, state, remote, policy, same, tmp.path(), stop)?.backup.is_empty()
+        let other = device("$root/racing")
+        let early = preview_from(git, other, remote, policy, stop)?
+        std.sys.Fs.write("$root/racing/$name", std.bytes.of_str("late edit\n"))?
+        assert (try { apply_from(git, other, remote, policy, early, tmp.path(), stop)? }) is .Err(.Conflict)
+        assert tip(git, other.root, "HEAD", stop)? == early.head
+    }
+}
+
+test "sync lab commits literal reviewed paths only and retains unrelated edits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let remote = fixture_remote(root)
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "local")
+        let _ = clone_from(git, path, remote, "notes/índice", true, stop)?
+        let state = device(path)
+        let policy = Policy { enabled: true, attachments: true }
+        std.sys.Fs.write("$path/Home & ideas.md", std.bytes.of_str("---\r\nkey: yes\r\n---\r\n[[Índice]] #tag\r\n"))?
+        std.sys.Fs.write("$path/[abc].md", std.bytes.of_str("first version\n"))?
+        std.sys.Fs.write("$path/-note.md", std.bytes.of_str("note\n"))?
+        std.sys.Fs.write("$path/picture.png", std.sys.Fs.read("$path/image.bin")?)?
+        std.sys.Fs.write("$path/.obsidian/app.json", std.bytes.of_str("local config"))?
+        std.sys.Fs.write("$path/other.bin", std.bytes.of_str("unknown"))?
+        std.sys.Fs.make_dir_all("$path/.trash")?
+        std.sys.Fs.write("$path/.trash/old.md", std.bytes.of_str("ignored"))?
+        let missing = preview_from(git, state, remote, policy, stop)?
+        assert (try { apply_from(git, state, remote, policy, missing, tmp.path(), stop)? }) is .Err(.MissingIdentity)
+        let _ = local(git, path, ["config", "--local", "user.name", "Lab"], stop)?
+        let _ = local(git, path, ["config", "--local", "user.email", "lab@example.invalid"], stop)?
+        let stale = preview_from(git, state, remote, policy, stop)?
+        std.sys.Fs.write("$path/[abc].md", std.bytes.of_str("edited again\n"))?
+        assert (try { apply_from(git, state, remote, policy, stale, tmp.path(), stop)? }) is .Err(.Changed)
+        let plan = preview_from(git, state, remote, policy, stop)?
+        assert plan.action == .Commit && plan.files.len() == 4 && plan.excluded.len() == 2
+        let receipt = apply_from(git, state, remote, policy, plan, tmp.path(), stop)?
+        assert receipt.tracking.ahead == 1 && receipt.tracking.behind == 0
+        assert tip(git, path, "HEAD^", stop)? == plan.head
+        assert tip(git, path, "HEAD:.obsidian/app.json", stop)? == tip(git, path, "HEAD^:.obsidian/app.json", stop)?
+        assert local(git, path, ["show", "HEAD:[abc].md"], stop)? == "edited again\n"
+        assert fingerprint(receipt.backup, "files/picture.png")? == fingerprint(path, "image.bin")?
+        assert status(git, path, stop)?.changes.len() == 2
+        assert tip(git, "$root/seed", "HEAD", stop)? == plan.target
+    }
+}
+
+test "sync lab autosaves via BloodVault and records an approved move" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+        let root = lab_root()
+        let git = std.sys.Env.var_non_empty("BV_SYNC_GIT") ?? ""
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let stop = source.token()
+        let remote = fixture_remote(root)
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "move")
+        let _ = clone_from(git, path, remote, "notes/índice", true, stop)?
+        let _ = local(git, path, ["config", "--local", "user.name", "Lab"], stop)?
+        let _ = local(git, path, ["config", "--local", "user.email", "lab@example.invalid"], stop)?
+        let editor = vault.app.State.new()
+        editor.loaded(path, vault.disk.load(path)?)
+        assert vault.work.run(mut editor, 0)
+        let policy = Policy { enabled: true, deletions: true }
+        editor.tabs[0].buf.replace(0, 0, "New text\n")
+        editor.tabs[0].touch()
+        request_save(mut editor, policy)?
+        assert vault.work.run(mut editor, 0)
+        assert editor.dirty_tabs() == 0 && vault.disk.open(path, "Home & ideas.md")?.text.starts_with("New text\n")
+        std.sys.Fs.make_dir_all("$path/Folder")?
+        std.sys.Fs.rename("$path/Home & ideas.md", "$path/Folder/Renamed.md")?
+        let state = device(path)
+        let safe = preview_from(git, state, remote, Policy { enabled: true }, stop)?
+        assert safe.excluded.len() == 1
+        let plan = preview_from(git, state, remote, policy, stop)?
+        assert plan.files.len() == 2
+        let done = apply_from(git, state, remote, policy, plan, tmp.path(), stop)?
+        assert done.tracking.ahead == 1 && status(git, path, stop)?.changes.is_empty()
+        assert local(git, path, ["show", "HEAD:Folder/Renamed.md"], stop)?.starts_with("New text\r\n")
+        assert local(git, path, ["show", "HEAD^:Home & ideas.md"], stop)?.contains("remote edit")
+    }
+}
