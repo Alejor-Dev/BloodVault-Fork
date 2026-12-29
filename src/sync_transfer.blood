@@ -3,7 +3,7 @@
 namespace vault.sync_git
 
 @derive(Copy, Eq, Show)
-pub enum Auth { Anonymous, Manager, ManagerCore, Keychain, Libsecret, Ssh }
+pub enum Auth { Anonymous, Manager, ManagerCore, Keychain, Libsecret, Ssh, Cli }
 
 /// Only the lab constructs a file endpoint. Public operations require GitHub.
 priv struct Endpoint { url: str, protocol: str, auth: Auth }
@@ -24,7 +24,7 @@ priv fn github(url: str, auth: Auth) -> Endpoint fails { Problem } {
     if url.len() > 512 || !url.starts_with(prefix) { fail .UnsupportedRemote }
     let rest = url[prefix.len()..].clone()
     let parts = rest.split("/")
-    if parts.len() != 2 || !slug(parts[0]) || !slug(parts[1]) || parts[1] == ".git" { fail .UnsupportedRemote }
+    if sensitive(rest) || parts.len() != 2 || !slug(parts[0]) || !slug(parts[1]) || parts[1] == ".git" { fail .UnsupportedRemote }
     Endpoint { url: url.clone(), protocol: if ssh { "ssh" } else { "https" }, auth }
 }
 
@@ -43,6 +43,7 @@ pub fn worker_env() -> std.sys.EnvMap needs { std.sys.Env } {
     for name in helper_vars() { keys.push(name.clone()) }
     keys.push("PATH")
     keys.push("XDG_CONFIG_HOME")
+    for name in ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"] { keys.push(name.clone()) }
     let pairs: Vec<(str, str)> = []
     for name in keys {
         if std.sys.Env.var_non_empty(name) is .Some(value) { pairs.push((name.clone(), value.clone())) }
@@ -50,7 +51,7 @@ pub fn worker_env() -> std.sys.EnvMap needs { std.sys.Env } {
     std.sys.EnvMap.from(pairs) catch { _ => std.sys.EnvMap.empty() }
 }
 
-priv fn transport(git: str, root: str, remote: Endpoint, args: Vec<str>, stop: std.tasks.CancelToken, repo: bool) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+priv fn transport(git: str, root: str, remote: Endpoint, args: Vec<str>, stop: std.tasks.CancelToken, repo: bool, limit: u64 = OUTPUT_LIMIT) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
     if !std.path.is_abs(git) { fail .Unavailable }
     let cmd = command(git, root, repo)
     let env: Vec<str> = [
@@ -72,6 +73,13 @@ priv fn transport(git: str, root: str, remote: Endpoint, args: Vec<str>, stop: s
             if std.sys.Env.var_non_empty(key) is .Some(value) { env.push("$key=$value") }
         }
     }
+    if remote.auth == .Manager && std.os.linux() { env.push("GCM_CREDENTIAL_STORE=secretservice") }
+    if remote.auth == .Cli {
+        env.push("GH_HOST=github.com")
+        env.push("GH_PROMPT_DISABLED=1")
+        env.push("GH_NO_UPDATE_NOTIFIER=1")
+        if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(dir) { env.push("XDG_CONFIG_HOME=$dir") }
+    }
     if remote.auth == .Ssh {
         // Constant OpenSSH options. No user or repository text in this value.
         env.push("GIT_SSH_COMMAND=ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no")
@@ -80,6 +88,8 @@ priv fn transport(git: str, root: str, remote: Endpoint, args: Vec<str>, stop: s
     cmd.env = .Some(move env)
     cmd.timeout_ns = 60000000000
     let helper = match remote.auth {
+        // Constant GitHub CLI helper, with no interpolation of user input.
+        .Cli => "!gh auth git-credential"
         .Manager => "manager"
         .ManagerCore => "manager-core"
         .Keychain => "osxkeychain"
@@ -92,7 +102,7 @@ priv fn transport(git: str, root: str, remote: Endpoint, args: Vec<str>, stop: s
     }
     if !helper.is_empty() { cmd.args.push("-c"); cmd.args.push("credential.helper=$helper") }
     for a in args { cmd.args.push(a.clone()) }
-    match capture(cmd, stop, OUTPUT_LIMIT, true) {
+    match capture(cmd, stop, limit, true) {
         .Ok(text) => text.clone()
         .Err(why) => fail why
     }
@@ -216,7 +226,7 @@ priv fn check_tree(raw: str, settings: bool) fails { Problem } {
     }
 }
 
-priv fn clone_from(git: str, destination: str, remote: Endpoint, branch: str, settings: bool, stop: std.tasks.CancelToken) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+priv fn clone_parent(destination: str) -> str needs { std.sys.Fs } fails { Problem } {
     if !std.path.is_abs(destination) { fail .InvalidRoot }
     let parent = std.path.parent(destination) catch { _ => fail .InvalidRoot }
     let leaf = std.path.file_name(destination) catch { _ => fail .InvalidRoot }
@@ -225,7 +235,13 @@ priv fn clone_from(git: str, destination: str, remote: Endpoint, branch: str, se
     if real != parent || std.path.join(real, leaf) != destination { fail .UnsafePath }
     if ancestor_repo(destination)? { fail .Nested }
     if std.sys.Fs.exists(destination) catch { _ => fail .InvalidRoot } { fail .DestinationExists }
+    parent
+}
+
+priv fn clone_from(git: str, destination: str, remote: Endpoint, branch: str, settings: bool, stop: std.tasks.CancelToken, expected: str = "") -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let parent = clone_parent(destination)?
     let id = advertised(git, parent, remote, branch, stop)?
+    if !expected.is_empty() && id != expected { fail .Changed }
     // Exclusive mkdir. Never adopt or remove an existing folder. A failed
     // attempt is left for inspection and is not returned as a working vault.
     std.sys.Fs.create_dir_mode(destination, 448u32) catch {

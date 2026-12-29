@@ -6,6 +6,7 @@ namespace vault.sync_git
 priv fn still_enrolled(g: Panel, root: str) needs { std.sys.Env, std.sys.Fs } fails { Problem } {
     let saved = settings(root)
     if !saved.automatic() || saved.pin != g.pin || saved.auth != g.auth ||
+        saved.profile != g.profile ||
         saved.schedule != g.schedule || saved.policy != g.policy { fail .NotApproved }
 }
 
@@ -44,7 +45,7 @@ priv fn automatic_run(mut g: Panel, git: str, state: vault.app.State, remote: En
         // checks. An interrupted fast-forward requires a full window refresh.
         g.refresh = plan.action == .FastForward
         still_enrolled(g, root)?
-        let receipt = apply_from(git, state, remote, g.policy, plan, g.folder, stop)?
+        let receipt = apply_from(git, state, remote, g.policy, plan, g.folder, stop, false, g.profile)?
         if g.refresh {
             for item in plan.files { g.affected.push(item.path.clone()) }
         } else {

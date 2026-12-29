@@ -51,6 +51,10 @@ priv fn sample(folder: str, role: str, name: str, id: str) -> str needs { std.sy
 }
 
 priv fn operate(mut g: Panel, mut state: vault.app.State, stop: std.tasks.CancelToken) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    if g.request.starts_with("gh-") {
+        run_setup(mut g, state, stop)
+        return
+    }
     if !g.policy.enabled || g.paused { fail .Disabled }
     if g.request == "status" || g.request == "inspect" {
         perform(mut g, mut state, stop)?
@@ -168,6 +172,14 @@ priv fn perform(mut g: Panel, mut state: vault.app.State, stop: std.tasks.Cancel
     } else {
         if !g.connected(root) { g.screen = .Settings; fail .UnsupportedRemote }
         let remote = github(g.url, g.auth)?
+        if action == "verify" {
+            let prefix = "refs/remotes/${report.remote}/"
+            if !g.upstream.starts_with(prefix) { fail .Changed }
+            let _ = advertised(git, root, remote, g.upstream[prefix.len()..], stop)?
+            g.screen = .Settings
+            g.detail = "Branch read access verified. Write access has not been tested."
+            return
+        }
         if action == "auto" {
             automatic_run(mut g, git, state, remote, stop)?
             return
@@ -211,7 +223,7 @@ priv fn perform(mut g: Panel, mut state: vault.app.State, stop: std.tasks.Cancel
         if action == "apply" {
             let .Some(plan) = g.plan else { fail .NotApproved }
             if plan.action != .Commit && plan.action != .FastForward { fail .NotApproved }
-            let done = apply_from(git, state, remote, policy, plan, g.folder, stop, g.local_only)?
+            let done = apply_from(git, state, remote, policy, plan, g.folder, stop, g.local_only, g.profile)?
             g.refresh = done.action == .FastForward
             if g.refresh { for item in plan.files { g.affected.push(item.path.clone()) } }
             if done.action == .Commit {

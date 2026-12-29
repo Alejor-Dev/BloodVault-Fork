@@ -3,9 +3,11 @@
 namespace vault.sync_git
 
 @derive(Copy, Eq, Show)
-pub enum Screen { Overview, Settings, Schedule, Consent, Changes, History, Versions, Conflicts, Resolution, Restore, Publish, Repair }
+pub enum Screen { Setup, Overview, Settings, Schedule, Consent, Changes, History, Versions, Conflicts, Resolution, Restore, Publish, Repair }
 
 pub struct Panel {
+    pub wizard: Wizard = Wizard {}
+    pub profile: Profile = Profile {}
     pub schedule: Schedule = Schedule {}
     pub timing: Timing = Timing {}
     pub failure: Option<Problem> = .None
@@ -53,8 +55,11 @@ pub struct Panel {
     pub refresh: bool = false
 }
 
-pub fn Panel.auth_name(g: Panel) -> str {
-    match g.auth {
+pub fn Panel.auth_name(g: Panel) -> str { auth_label(g.auth) }
+
+pub fn auth_label(auth: Auth) -> str {
+    match auth {
+        .Cli => "GitHub CLI"
         .Anonymous => "Anonymous HTTPS"
         .Manager => "Git Credential Manager"
         .ManagerCore => "Manager Core"
@@ -85,10 +90,12 @@ pub fn settings(root: str) -> Panel needs { std.sys.Env, std.sys.Fs } {
     panel.folder = std.path.join(dir, "recovery")
     let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/settings", 1024) catch { _ => return panel }
     let fields = std.text.from_utf8_lossy(bytes.view_of()).split("\n")
-    let current = fields.len() == 8 && fields[0] == "BV6"
+    let v7 = fields.len() == 10 && fields[0] == "BV7"
+    let current = v7 || (fields.len() == 8 && fields[0] == "BV6")
     if !current && !(fields.len() == 7 && fields[0] == "BV5") { return panel }
     for i in 1..4 { if fields[i] != "true" && fields[i] != "false" { return panel } }
     panel.auth = match fields[4] {
+        "Cli" => .Cli
         "Manager" => .Manager
         "ManagerCore" => .ManagerCore
         "Keychain" => .Keychain
@@ -96,6 +103,11 @@ pub fn settings(root: str) -> Panel needs { std.sys.Env, std.sys.Fs } {
         "Ssh" => .Ssh
         "Anonymous" => .Anonymous
         _ => return panel
+    }
+    if v7 {
+        let profile = Profile { name: fields[8].clone(), pattern: fields[9].clone() }
+        if !profile.valid() { return panel }
+        panel.profile = profile.clone()
     }
     panel.policy = Policy { enabled: true, attachments: fields[1] == "true", deletions: fields[2] == "true" }
     panel.paused = fields[3] == "true"
@@ -113,6 +125,7 @@ priv fn store_settings(root: str, g: Panel) needs { std.sys.Fs, std.sys.Env } fa
     external(root, dir)?
     let auth = match g.auth {
         .Anonymous => "Anonymous"
+        .Cli => "Cli"
         .Manager => "Manager"
         .ManagerCore => "ManagerCore"
         .Keychain => "Keychain"
@@ -120,7 +133,7 @@ priv fn store_settings(root: str, g: Panel) needs { std.sys.Fs, std.sys.Env } fa
         .Ssh => "Ssh"
     }
     let text = if g.policy.enabled {
-        "BV6\n${g.policy.attachments}\n${g.policy.deletions}\n${g.paused}\n$auth\n${g.pin}\n${g.last}\n${encode_schedule(g.schedule)}"
+        "BV7\n${g.policy.attachments}\n${g.policy.deletions}\n${g.paused}\n$auth\n${g.pin}\n${g.last}\n${encode_schedule(g.schedule)}\n${g.profile.name}\n${g.profile.pattern}"
     } else { "off" }
     std.sys.Fs.write_atomic("$dir/settings", std.bytes.of_str(text)) catch { _ => fail .BackupFailed }
 }
@@ -135,6 +148,7 @@ pub fn Panel.count(g: Panel) -> u64 {
 }
 
 priv fn forget_preview(mut g: Panel) {
+    g.wizard = Wizard {}
     g.plan = .None
     g.review = .None
     g.resolution = .None
@@ -150,6 +164,9 @@ priv fn forget_preview(mut g: Panel) {
 
 pub fn message(why: Problem) -> str {
     match why {
+        .MissingCli => "Install GitHub CLI or enter owner/repository to continue."
+        .BrowserLogin => "Browser sign-in requires Git Credential Manager and a secure keychain."
+        .CheckCreation => "Check your GitHub account before retrying. Creation is unverified."
         .InvalidRoot => "Open the root of an existing Git checkout."
         .Subdirectory | .Nested => "Open a standalone repository at its root."
         .Unavailable => "Install Git or check the executable search path."
@@ -197,6 +214,7 @@ priv fn next_auth(auth: Auth) -> Auth {
         .Manager => .ManagerCore
         .ManagerCore => .Keychain
         .Keychain => .Libsecret
+        .Libsecret => .Cli
         _ => .Anonymous
     }
 }
@@ -217,6 +235,10 @@ pub fn handle(mut g: Panel, root: str, action: str) {
     }
     let opening = !g.open
     g.open = true
+    if action == "setup" || action.starts_with("gh-") {
+        setup_action(mut g, root, action)
+        return
+    }
     if action == "next" || action == "prev" {
         if action == "next" && g.offset + 1 < g.count() { g.offset += 1 }
         if action == "prev" && g.offset > 0 { g.offset -= 1 }
@@ -312,7 +334,7 @@ pub fn handle(mut g: Panel, root: str, action: str) {
             g.input = ""
             return
         }
-        "sync" | "commit" | "fetch" | "status" | "inspect" | "history" | "conflicts" | "backup" => {
+        "verify" | "sync" | "commit" | "fetch" | "status" | "inspect" | "history" | "conflicts" | "backup" => {
             forget_preview(mut g)
             g.screen = if action == "inspect" { .Settings } else { .Overview }
         }

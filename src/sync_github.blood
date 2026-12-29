@@ -1,0 +1,147 @@
+/// GitHub integrations use the system credential store through installed
+/// tools. The application never asks a helper to print a credential.
+namespace vault.sync_git
+
+pub struct Repository { pub name: str, pub visibility: str }
+pub struct RemoteBranch { pub name: str, pub id: str }
+
+priv fn repository_name(value: str) -> bool {
+    if sensitive(value) { return false }
+    let parts = value.split("/")
+    if parts.len() != 2 || parts[0].len() > 39 || parts[1].len() > 100 { return false }
+    if !slug(parts[0]) || !slug(parts[1]) || parts[1].ends_with(".git") { return false }
+    !parts[0].contains(".") && !parts[0].contains("_") && !parts[0].ends_with("-")
+}
+
+priv fn endpoint_for(name: str, auth: Auth) -> Endpoint fails { Problem } {
+    if !repository_name(name) { fail .UnsupportedRemote }
+    let url = if auth == .Ssh { "git@github.com:$name.git" } else { "https://github.com/$name.git" }
+    github(url, auth)?
+}
+
+priv fn parse_repositories(text: str) -> Vec<Repository> fails { Problem } {
+    let rows: Vec<Repository> = []
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        let fields = line.split("\t")
+        if fields.len() != 2 || !repository_name(fields[0]) { fail .InvalidOutput }
+        if fields[1] != "private" && fields[1] != "public" && fields[1] != "internal" { fail .InvalidOutput }
+        if rows.len() >= 30 { fail .TooLarge }
+        rows.push(Repository { name: fields[0].clone(), visibility: fields[1].clone() })
+    }
+    rows
+}
+
+priv fn parse_branches(text: str) -> Vec<RemoteBranch> fails { Problem } {
+    let rows: Vec<RemoteBranch> = []
+    let names: std.Set<str> = std.Set.new()
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        let fields = line.split("\t")
+        if fields.len() != 2 || fields[0].len() != 40 || !fields[1].starts_with("refs/heads/") { fail .InvalidOutput }
+        let name = fields[1][11..].clone()
+        if name.is_empty() || name.starts_with("-") || name == "HEAD" || name.contains("\r") ||
+            !names.insert(name.clone()) { fail .InvalidOutput }
+        if rows.len() >= 2048 { fail .TooLarge }
+        rows.push(RemoteBranch { name, id: object_id(fields[0])? })
+    }
+    if rows.is_empty() { fail .MissingBranch }
+    rows
+}
+
+priv fn branches(git: str, remote: Endpoint, stop: std.tasks.CancelToken) -> Vec<RemoteBranch> needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let dir = std.path.parent(git) catch { _ => fail .Unavailable }
+    let text = transport(git, dir, remote, ["ls-remote", "--quiet", "--heads", "--refs", "--", remote.url.clone()], stop, false, 524288)?
+    parse_branches(text)?
+}
+
+priv fn find_cli() -> str needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    let delim = if std.os.windows() { ";" } else { ":" }
+    for dir in path.split(delim) {
+        if !std.path.is_abs(dir) { continue }
+        let file = std.path.join(dir, if std.os.windows() { "gh.exe" } else { "gh" })
+        if std.sys.Fs.exists(file) catch { _ => false } {
+            return std.sys.Fs.resolve(file) catch { _ => fail .MissingCli }
+        }
+    }
+    fail .MissingCli
+}
+
+priv fn account_env(browser: bool) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["GH_HOST=github.com", "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1",
+        "GH_NO_EXTENSION_UPDATE_NOTIFIER=1", "NO_COLOR=1", "LC_ALL=C", "GIT_CONFIG_GLOBAL=", "GIT_CONFIG_NOSYSTEM=1"]
+    let delim = if std.os.windows() { ";" } else { ":" }
+    let dirs: Vec<str> = []
+    let path = std.sys.Env.var("PATH") ?? ""
+    for dir in path.split(delim) { if std.path.is_abs(dir) { dirs.push(dir.clone()) } }
+    env.push("PATH=${std.text.join(dirs, delim)}")
+    let names = helper_vars()
+    for key in transport_vars() { names.push(key.clone()) }
+    names.push("XDG_CONFIG_HOME")
+    if browser {
+        if std.os.linux() { env.push("GCM_CREDENTIAL_STORE=secretservice") }
+        for key in ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"] { names.push(key.clone()) }
+    }
+    for key in names {
+        if std.sys.Env.var_non_empty(key) is .Some(value) { env.push("$key=$value") }
+    }
+    env
+}
+
+/// Use the official GCM browser flow. Never start gh auth login here:
+/// some versions fall back to plaintext when no keychain is available.
+priv fn sign_in(git: str, stop: std.tasks.CancelToken) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let cmd = std.sys.command(git)
+    cmd.cwd = std.path.parent(git) catch { _ => fail .Unavailable }
+    cmd.env = .Some(account_env(true))
+    cmd.args = ["-c", "core.hooksPath=/dev/null", "credential-manager", "github", "login", "--browser"]
+    cmd.timeout_ns = 180000000000
+    match capture(cmd, stop, 16384) {
+        .Ok(_) => {}
+        .Err(Problem.Rejected { .. }) => fail .BrowserLogin
+        .Err(why) => fail why
+    }
+}
+
+priv fn api(cli: str, args: Vec<str>, stop: std.tasks.CancelToken) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let cmd = std.sys.command(cli)
+    cmd.cwd = std.path.parent(cli) catch { _ => fail .MissingCli }
+    cmd.args = ["api", "--hostname", "github.com"]
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.env = .Some(account_env(false))
+    cmd.timeout_ns = 30000000000
+    match capture(cmd, stop, 32768) {
+        .Ok(value) => value.clone()
+        .Err(Problem.Rejected { .. }) => fail .AccessDenied
+        .Err(why) => fail why
+    }
+}
+
+priv fn account(cli: str, stop: std.tasks.CancelToken) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let result = api(cli, ["user", "--jq", ".login"], stop)?
+    let name = result.trim().clone()
+    if !repository_name("$name/test") { fail .InvalidOutput }
+    name
+}
+
+priv fn repositories(cli: str, page: u64, stop: std.tasks.CancelToken) -> Vec<Repository> needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    if page == 0 || page > 1000 { fail .TooLarge }
+    let text = api(cli, ["user/repos?sort=updated&per_page=30&page=$page", "--jq", ".[] | [.full_name, .visibility] | @tsv"], stop)?
+    parse_repositories(text)?
+}
+
+priv fn create_args(owner: str, name: str, approval: str) -> Vec<str> fails { Problem } {
+    let target = "$owner/$name"
+    if !repository_name(target) || approval != target { fail .NotApproved }
+    ["user/repos", "--method", "POST", "--raw-field", "name=$name", "--field", "private=true",
+        "--field", "auto_init=true", "--jq", "[.full_name, .visibility] | @tsv"]
+}
+
+priv fn create_private(cli: str, owner: str, name: str, approval: str, stop: std.tasks.CancelToken) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    let args = create_args(owner, name, approval)?
+    if account(cli, stop)? != owner { fail .Changed }
+    let response = api(cli, args, stop) catch { _ => fail .CheckCreation }
+    let rows = parse_repositories(response) catch { _ => fail .CheckCreation }
+    if rows.len() != 1 || rows[0].name != approval || rows[0].visibility != "private" { fail .CheckCreation }
+}
