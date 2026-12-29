@@ -44,7 +44,10 @@ priv fn git_home(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
         git_line(mut v, "intro", "Review and sync this vault with an existing GitHub checkout.", th.text, 15.0)
         git_line(mut v, "policy", "Start with a local check. Network access requires a separate confirmation.", th.soft)
         git_line(mut v, "defaults", "Manual sync   /   Markdown only   /   Backups before changes", th.muted)
-        git_button(th, mut v, "enable", "Enable Git Sync", true)
+        v.row("start", git_row()) { mut v =>
+            git_button(th, mut v, "enable", "Enable Git Sync", true)
+            git_button(th, mut v, "setup", "Set up GitHub")
+        }
         return
     }
     let url = if g.url.is_empty() { "Run diagnostics to check this repository." } else { g.url.clone() }
@@ -70,6 +73,7 @@ priv fn git_home(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
             else if !g.url.is_empty() && git_fits(mut v, g.url) && git_fits(mut v, "${g.branch}    →    ${g.upstream}") {
                 git_button(th, mut v, "connect", "Confirm repository", true)
             }
+            if g.connected(s.root) { git_button(th, mut v, "verify", "Verify access") }
             git_button(th, mut v, "inspect", "Diagnostics")
             git_button(th, mut v, "pause", "Pause")
             git_button(th, mut v, "disable", "Disable")
@@ -187,6 +191,8 @@ priv fn git_panel(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
             }
             if g.busy {
                 git_line(mut v, "progress", if g.cancel { "Stopping safely…" } else { "Running ${g.request}…" }, th.soft)
+            } else if g.screen == .Setup {
+                github_setup(th, s, mut v)
             } else {
                 if g.policy.enabled && !g.paused {
                     v.row("navigation", git_row()) { mut v =>
@@ -195,6 +201,7 @@ priv fn git_panel(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
                         git_button(th, mut v, "schedule", "Automatic", g.screen == .Schedule || g.screen == .Consent)
                         git_button(th, mut v, "history", "Backups", g.screen == .History)
                         git_button(th, mut v, "conflicts", "Conflicts", g.screen == .Conflicts)
+                        git_button(th, mut v, "setup", "GitHub")
                     }
                 }
                 if g.screen == .Overview || g.screen == .Settings { git_home(th, s, mut v) }

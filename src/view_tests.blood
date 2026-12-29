@@ -440,7 +440,7 @@ test "Git Sync indicator, shortcut and palette respect the modal and opt-in" {
         press(mut d, .Escape)
         press(mut d, .Char('p'), CTRL)
         write(mut d, "Git Sync")
-        assert d.s.actions.len() == 12
+        assert d.s.actions.len() == 13
         assert d.s.actions[0].hint == "Ctrl+Alt+S"
         write(mut d, " settings")
         press(mut d, .Enter)

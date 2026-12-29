@@ -242,6 +242,13 @@ priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64) needs { 
         .Toggle(id) => toggle_plugin(mut s, id)
         .Theme => keep_theme(s.light)
         .Plugin { id, command } => run_plugin(mut s, id, command)
+        .GitFolder => {
+            let opts = ui.desktop.OpenFileOptions { title: .Some("Choose the parent of the new clone"), can_choose_files: false, can_choose_directories: true }
+            let picked = ui.desktop.open_files(opts) catch { _ => .None }
+            if picked is .Some(paths) && !paths.is_empty() {
+                s.git.input = std.path.join(paths[0], vault.path.file_name(s.git.wizard.repository))
+            }
+        }
         .PickFolder => {
             if s.dirty_tabs() > 0 { s.say("Save your changes before opening another folder", true); return }
             let opts = ui.desktop.OpenFileOptions { title: .Some("Open a folder of notes"), can_choose_files: false, can_choose_directories: true }

@@ -153,6 +153,7 @@ pub enum Msg {
 
 @derive(Eq, Show)
 pub enum Job {
+    GitFolder
     PickFolder
     Load { root: str }
     Read { path: str, fresh: bool, line: Option<u32>, visit: bool }
@@ -1214,7 +1215,11 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         _ => s.suggest = .None
     }
     match move m {
-        .Git(action) => if !s.root.is_empty() && s.dialog is .None && !s.loading {
+        .Git(action) => if (!s.root.is_empty() || action == "setup" || s.git.open) && s.dialog is .None && !s.loading {
+            if s.git.screen == .Setup && !s.git.busy {
+                if action == "gh-folder" && s.git.wizard.step == .Destination { s.jobs.push(.GitFolder); return }
+                if action == "gh-access" { s.jobs.push(.Url("https://github.com/settings/applications")); return }
+            }
             s.palette = .None
             vault.sync_git.handle(mut s.git, s.root, action)
         }
@@ -1506,7 +1511,7 @@ priv fn State.app_commands(s: State) -> Vec<(str, str, str)> {
         ("commit", "Commit local changes"), ("push", "Push changes"), ("status", "Show status"),
         ("history", "Show history"), ("conflicts", "Resolve conflicts"), ("restore", "Restore version"),
         ("pause", "Pause synchronization"), ("resume", "Resume synchronization"),
-        ("settings", "Open settings"), ("inspect", "Run diagnostics")] {
+        ("setup", "Set up GitHub"), ("settings", "Open settings"), ("inspect", "Run diagnostics")] {
         out.push(("git-$id", "Git Sync: $title", if id == "sync" { "Ctrl+Alt+S" } else { "" }))
     }
     out

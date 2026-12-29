@@ -273,6 +273,8 @@ priv fn welcome(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
             v.text("text", "Open a folder of Markdown notes. Files stay where they are.", text)
             v.button_box("open", "Open folder", fixed(150.0), fixed(38.0), button, .PickFolder)
             v.text("hint", "Ctrl+O", text)
+            let secondary = v.style(ui.Style { color: .Some(rgb(th.text)), font: ui.Font.sized(14.0, 1), ..press(th, 8.0, .Some(rgb(th.raised))) })
+            v.button_box("github", "Set up GitHub", fixed(150.0), fixed(38.0), secondary, .Git("setup"))
         }
     }
 }

@@ -131,6 +131,18 @@ priv fn window(root: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env
                 if s.done { s.git.open = true }
                 git_turn(mut r, mut s)
                 if automatic { vault.sync_git.complete(mut s.git, clock.elapsed_ns() / 1000000) }
+                if s.git.wizard.activate && s.git.open && !s.git.closing && s.dirty_tabs() == 0 {
+                    let folder = s.git.wizard.folder.clone()
+                    let auth = s.git.wizard.auth
+                    s.git.wizard.activate = false
+                    s.loading = true
+                    s.jobs.push(.Load(folder.clone()))
+                    let _ = vault.work.run(mut s, host)
+                    if s.root == folder && !s.git.policy.enabled {
+                        s.git.auth = auth
+                        vault.sync_git.handle(mut s.git, s.root, "enable")
+                    }
+                }
                 if s.git.refresh { vault.work.refresh_git(mut s) }
                 if !s.git.continuation.is_empty() {
                     let next = std.mem.replace(mut s.git.continuation, "")
